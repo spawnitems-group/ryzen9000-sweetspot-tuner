@@ -26,7 +26,7 @@ APPLY_PS1 = os.path.join(WORK_DIR, "apply_sweetspot.ps1")
 APPLY_BAT = os.path.join(WORK_DIR, "apply_sweetspot.bat")
 TASK_NAME = "SpawnItems_Ryzen9000_SweetSpot_Apply"
 REPORT_FILE = os.path.join(WORK_DIR, "zen5_tuning_report.json")
-APP_VERSION = "1.1.1-alpha"
+APP_VERSION = "1.1.2-alpha"
 
 
 class KeepAwake:

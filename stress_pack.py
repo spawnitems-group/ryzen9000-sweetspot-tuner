@@ -11,9 +11,11 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -176,17 +178,115 @@ def import_folder(work_dir, kind, src_dir):
     return (True, f"{kind} imported into {dst}.") if ok else (False, f"{kind} executable not found in selected folder.")
 
 
+# ---------------------------------------------------------------------------------------------------------
+# Network layer. Python on Windows trusts only the root certificates that are ALREADY in the Windows store;
+# Windows itself downloads missing roots on demand (automatic root update), Python never does. Sites with
+# newer chains (download.mersenne.ca: Let's Encrypt YR1 -> ISRG Root YR -> ISRG Root X1; www.mersenne.org:
+# Sectigo R46) therefore fail with CERTIFICATE_VERIFY_FAILED on PCs that never visited such a site in Edge.
+# Fix: 1) Windows store + certifi bundle (if bundled), 2) on a certificate error fall back to the Windows TLS
+# stack (curl.exe, then PowerShell) which verifies the certificate itself and fetches missing roots.
+# Certificate checking is never switched off.
+# ---------------------------------------------------------------------------------------------------------
+_SSL_CTX = None
+
+
+def _ssl_context():
+    global _SSL_CTX
+    if _SSL_CTX is None:
+        ctx = ssl.create_default_context()          # Windows: ROOT + CA system stores
+        try:
+            import certifi                           # Mozilla bundle, frozen into the EXE by PyInstaller's hook
+            ctx.load_verify_locations(certifi.where())
+        except Exception:
+            pass
+        _SSL_CTX = ctx
+    return _SSL_CTX
+
+
+def _urlopen(req, timeout):
+    return urllib.request.urlopen(req, timeout=timeout, context=_ssl_context())
+
+
+def _is_cert_error(e):
+    if isinstance(e, ssl.SSLCertVerificationError):
+        return True
+    if isinstance(e, urllib.error.URLError) and isinstance(getattr(e, "reason", None), ssl.SSLError):
+        return True
+    return "CERTIFICATE_VERIFY_FAILED" in str(e)
+
+
+def _win_exe(name):
+    p = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", name)
+    return p if os.path.isfile(p) else None
+
+
+def _win_download(url, dst_path, timeout):
+    """Download via the Windows TLS stack (Schannel). Returns None on success, else an error text."""
+    errors = []
+    curl = _win_exe("curl.exe")
+    if curl:
+        base = [curl, "-sS", "-L", "--fail", "--retry", "2", "--connect-timeout", "20", "--max-time", str(int(timeout) + 120),
+                "-A", UA_HDR["User-Agent"], "-o", dst_path, url]
+        for extra in (["--ssl-revoke-best-effort"], []):       # option unknown on very old curl.exe -> retry without
+            try:
+                r = subprocess.run(base[:1] + extra + base[1:], capture_output=True, text=True,
+                                   timeout=int(timeout) + 150, creationflags=CREATE_NO_WINDOW)
+                if r.returncode == 0 and os.path.isfile(dst_path) and os.path.getsize(dst_path) > 0:
+                    return None
+                errors.append(f"curl.exe {r.returncode}: {(r.stderr or '').strip()[:160]}")
+            except Exception as e:
+                errors.append(f"curl.exe: {e}")
+    ps = _win_exe(os.path.join("WindowsPowerShell", "v1.0", "powershell.exe"))
+    if ps:
+        env = dict(os.environ, SST_URL=url, SST_OUT=dst_path, SST_UA=UA_HDR["User-Agent"])
+        cmd = ("$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
+               "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; "
+               "Invoke-WebRequest -UseBasicParsing -Uri $env:SST_URL -OutFile $env:SST_OUT -UserAgent $env:SST_UA")
+        try:
+            r = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+                               capture_output=True, text=True, env=env, timeout=int(timeout) + 150,
+                               creationflags=CREATE_NO_WINDOW)
+            if r.returncode == 0 and os.path.isfile(dst_path) and os.path.getsize(dst_path) > 0:
+                return None
+            errors.append(f"PowerShell {r.returncode}: {(r.stderr or '').strip()[:160]}")
+        except Exception as e:
+            errors.append(f"PowerShell: {e}")
+    return "; ".join(errors) or "no Windows download tool available"
+
+
+def _cert_fallback_error(e, win_err):
+    return RuntimeError(f"certificate check failed in Python ({e}); Windows download also failed ({win_err}). "
+                        "Check the PC's date/time, antivirus HTTPS scanning or proxy, then retry.")
+
+
 def _http_get_text(url, timeout=20):
     req = urllib.request.Request(url, headers=UA_HDR)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="ignore")
+    try:
+        with _urlopen(req, timeout) as resp:
+            return resp.read().decode("utf-8", errors="ignore")
+    except Exception as e:
+        if not (_is_cert_error(e) and os.name == "nt"):
+            raise
+        fd, tmp = tempfile.mkstemp(suffix=".txt")
+        os.close(fd)
+        try:
+            err = _win_download(url, tmp, timeout)
+            if err:
+                raise _cert_fallback_error(e, err)
+            with open(tmp, "rb") as f:
+                return f.read().decode("utf-8", errors="ignore")
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def _download_file(url, dst_path, progress=None, label="", timeout=60):
     tmp = dst_path + ".part"
     req = urllib.request.Request(url, headers=UA_HDR)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen(req, timeout) as resp:
             total = int(resp.headers.get("Content-Length") or 0)
             done = 0
             with open(tmp, "wb") as out:
@@ -200,13 +300,26 @@ def _download_file(url, dst_path, progress=None, label="", timeout=60):
                         progress(min(0.99, done / total), f"{label} ({done / 1048576:.1f} / {total / 1048576:.1f} MB)")
         os.replace(tmp, dst_path)
         return done
-    except Exception:
+    except Exception as e:
         try:
             if os.path.exists(tmp):
                 os.remove(tmp)
         except OSError:
             pass
-        raise
+        if not (_is_cert_error(e) and os.name == "nt"):
+            raise
+        if progress:
+            progress(0.5, f"{label} (Windows download …)")
+        err = _win_download(url, tmp, timeout)
+        if err:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            raise _cert_fallback_error(e, err)
+        os.replace(tmp, dst_path)
+        return os.path.getsize(dst_path)
 
 
 def _github_asset_url(api_url, predicate, fallback_url):
@@ -226,7 +339,7 @@ def _latest_tag_via_redirect(latest_url, timeout=15):
     """github.com/<repo>/releases/latest redirects to /releases/tag/<tag> - works without the rate-limited API."""
     try:
         req = urllib.request.Request(latest_url, headers=UA_HDR, method="HEAD")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen(req, timeout) as resp:
             final = resp.geturl()
         if "/releases/tag/" in final:
             return final.rsplit("/releases/tag/", 1)[1].strip("/")

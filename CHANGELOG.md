@@ -1,5 +1,18 @@
 # Changelog – Ryzen 9000 Sweet-Spot Tuner
 
+## v1.1.2-alpha (2026-12-07) – Downloads: Zertifikatsfehler behoben
+
+**Befund (Entwickler-PC, v1.1.1):** „Prime95 download failed: … CERTIFICATE_VERIFY_FAILED … unable to get local issuer certificate“.
+
+* **Ursache:** Python unter Windows vertraut nur den Stammzertifikaten, die **bereits** im Windows-Zertifikatspeicher liegen. Windows lädt fehlende Stammzertifikate nur bei eigenen Verbindungen nach (Edge, Schannel), Python tut das nie. `download.mersenne.ca` nutzt die neue Let's-Encrypt-Kette (YR1 → ISRG Root YR → ISRG Root X1), `www.mersenne.org` Sectigo R46. Fehlt die Wurzel lokal, scheitert der Download. Der Cloud-Test hatte das nicht gezeigt, weil dort ein Proxy mit eigener CA dazwischen sitzt.
+* **Fix (`stress_pack.py`):**
+  * Alle Downloads nutzen Windows-Speicher **plus** das certifi-Stammzertifikat-Bündel (Mozilla). Es wird von `Build_Windows.bat` installiert (falls nötig) und in die EXE gepackt.
+  * Meldet Python trotzdem einen Zertifikatsfehler, lädt das Tool über Windows selbst (`curl.exe`, sonst PowerShell). Windows prüft das Zertifikat dabei selbst und holt fehlende Stammzertifikate nach.
+  * Die Zertifikatsprüfung wird **nie** abgeschaltet.
+  * Scheitern beide Wege, nennt die Meldung die üblichen Ursachen (Datum/Uhrzeit, HTTPS-Scan des Virenscanners, Proxy).
+* Gilt für alle Downloads: Prime95, y-cruncher, PawnIO, RyzenSMU.bin.
+* **Geprüft:** Mit leerem Zertifikatspeicher tritt exakt der gemeldete Fehler auf. Mit certifi laden download.mersenne.ca, www.mersenne.org, github.com und numberworld.org über ihre echten Zertifikate. `tests/test_stress_pack.py` hat 8 neue Prüfungen für den Ausweichweg (alle 23 grün).
+
 ## v1.1.1-alpha (2026-12-07) – Erkenntnisse aus dem ersten echten Voll-Lauf (9950X, PDX-Enigma)
 
 **Befund des Testers (v1.1.0):** Stabilitätsprüfung seiner BIOS-Werte 10 min stabil. Im Voll-Lauf ging die Suche bei C1 (CPPC #14, BIOS -12) bis -44. Der Tiefentest fand AI-GEMM-Fehler bei -44/-42/-40 und ging in +2-Schritten zurück, bei -38 kam dann unter y-cruncher ein harter Hänger (14 %). Der Crash-Schutz hat korrekt gelernt („Core 1 at CO -38“). Danach Curve Shaper auf Auto gestellt, der Lauf kam weiter.

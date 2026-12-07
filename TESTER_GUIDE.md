@@ -1,4 +1,4 @@
-# Tester Guide – Ryzen 9000 Sweet-Spot Tuner v1.1.1-alpha (Ryzen 9 9950X)
+# Tester Guide – Ryzen 9000 Sweet-Spot Tuner v1.1.2-alpha (Ryzen 9 9950X)
 
 Thanks for testing! This is the first full run on real silicon. It happens in **two steps**:
 
@@ -21,7 +21,7 @@ Supported CPU in v1.1: **Ryzen 9 9950X** (non-X3D). Other Ryzen 9000 models, inc
 
 ## Setup (once)
 
-1. Extract `Ryzen9000-SweetSpot-Tuner-v1.1.1-alpha-windows.zip` to e.g. `C:\Tools\Ryzen9000Tuner` (no special characters in the path).
+1. Extract `Ryzen9000-SweetSpot-Tuner-v1.1.2-alpha-windows.zip` to e.g. `C:\Tools\Ryzen9000Tuner` (no special characters in the path).
 2. Double-click **`Start_Tuner.bat`** and confirm the Administrator prompt.
 3. Click **Stress Pack & PawnIO → Set up …** and install **PawnIO + RyzenSMU.bin** (required), **Prime95** and **y-cruncher** (strongly recommended). All come from the official sources.
 

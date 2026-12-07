@@ -4,7 +4,7 @@
 
 Automatic **per-core Curve Optimizer** and **PBO power limits (PPT / TDC / EDC)** for **AMD Ryzen 9000 (Granite Ridge · Zen 5)**, starting with the **Ryzen 9 9950X**. Same philosophy and design system as the RDNA 4 and Ryzen 7 5800X3D Sweet-Spot Tuners: pick a goal and a safety level, click **Start**. Signed **PawnIO** driver only (no WinRing0), Dark/Light UI, 10 UI languages.
 
-> **Status: v1.1.1-alpha.** Hardware access (SMU mailbox, CO read/write, PBO limits, PM table) is verified on a real Ryzen 9 9950X (non-X3D; Gigabyte X670E AORUS PRO X, BIOS F41b). Other Ryzen 9000 models – including the 9950X3D – are refused until verified, one by one. Test process and status: [TEST_PLAN.md](TEST_PLAN.md) (German).
+> **Status: v1.1.2-alpha.** Hardware access (SMU mailbox, CO read/write, PBO limits, PM table) is verified on a real Ryzen 9 9950X (non-X3D; Gigabyte X670E AORUS PRO X, BIOS F41b). Other Ryzen 9000 models – including the 9950X3D – are refused until verified, one by one. Release notes, Reddit replies and the internal test log live in `docs/` (local only).
 
 ---
 
@@ -120,4 +120,4 @@ The binaries are not code-signed. Generic heuristics can occasionally flag unsig
 
 ## Project files
 
-`app_ui.py` (UI) · `autotuner.py` (hardware controller, logon task, reports) · `smart_engine.py` (tuning logic) · `stress_pack.py` (PawnIO / Prime95 / y-cruncher) · `preflight.py` · `i18n*.py` · `zen5_smu_bridge.cpp` · `zen5_stress.cpp` · `probe/` (read-only hardware probe) · `alpha_test/` (write-verify test v0.2) · `tests/` · `TESTER_GUIDE.md` (for testers) · `TEST_PLAN.md` (internal test process, German) · `zen5_tuner_llm_kontextdatei.md` (full technical context).
+`app_ui.py` (UI) · `autotuner.py` (hardware controller, logon task, reports) · `smart_engine.py` (tuning logic) · `stress_pack.py` (PawnIO / Prime95 / y-cruncher) · `preflight.py` · `i18n*.py` · `zen5_smu_bridge.cpp` · `zen5_stress.cpp` · `probe/` (read-only hardware probe) · `alpha_test/` (write-verify test v0.2) · `tests/` · `TESTER_GUIDE.md` (for testers) · `docs/` (release notes, Reddit posts/replies, testers – local only) · `zen5_tuner_llm_kontextdatei.md` (full technical context).

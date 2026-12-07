@@ -33,8 +33,11 @@ if errorlevel 1 (
 echo === 3/4 PyInstaller (one-folder, no UPX) ===
 "%PY%" make_version_info.py
 "%PY%" -m pip show pyinstaller >nul 2>&1 || "%PY%" -m pip install --quiet "pyinstaller>=6.10,<7"
+rem certifi = Mozilla root bundle for the downloads (Windows store alone misses newer roots, e.g. Let's Encrypt YR / Sectigo R46)
+"%PY%" -m pip show certifi >nul 2>&1 || "%PY%" -m pip install --quiet certifi
 "%PY%" -m PyInstaller --noconfirm --clean --onedir --noupx --windowed --uac-admin --version-file version_info.txt ^
   --hidden-import i18n_de --hidden-import i18n_es --hidden-import i18n_fr --hidden-import i18n_pt ^
+  --hidden-import certifi ^
   --hidden-import i18n_uk --hidden-import i18n_zh --hidden-import i18n_ja --hidden-import i18n_hi --hidden-import i18n_ar ^
   --exclude-module PIL --exclude-module numpy --exclude-module setuptools --exclude-module pkg_resources ^
   --name %NAME% app_ui.py

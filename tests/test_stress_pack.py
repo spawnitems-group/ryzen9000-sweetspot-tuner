@@ -103,6 +103,61 @@ def main():
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
+    # ---- network layer: certificate error -> Windows TLS fallback (simulated), other errors unchanged ----
+    import ssl
+    import urllib.error
+    orig = (sp._urlopen, sp._win_download, sp.os.name)
+    work = tempfile.mkdtemp(prefix="sp_net_")
+    try:
+        cert_err = urllib.error.URLError(ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate"))
+        calls = []
+
+        def boom(req, timeout):
+            raise cert_err
+
+        def fake_win(url, dst, timeout):
+            calls.append(url)
+            with open(dst, "wb") as f:
+                f.write(b"PK-fake-archive")
+            return None
+        sp._urlopen, sp._win_download = boom, fake_win
+        sp.os.name = "nt"
+        dst = os.path.join(work, "a.zip")
+        n = sp._download_file("https://download.mersenne.ca/x.zip", dst, timeout=5)
+        check("cert error -> Windows download used", calls == ["https://download.mersenne.ca/x.zip"] and n == 15 and os.path.isfile(dst), (calls, n))
+        check("no .part left behind", not os.path.exists(dst + ".part"))
+        check("page text via Windows fallback", sp._http_get_text("https://www.mersenne.org/download/", timeout=5) == "PK-fake-archive")
+        sp._win_download = lambda url, d, t: "curl.exe 35: schannel failed"
+        try:
+            sp._download_file("https://download.mersenne.ca/x.zip", os.path.join(work, "b.zip"), timeout=5)
+            check("both paths fail -> clear error", False)
+        except RuntimeError as e:
+            check("both paths fail -> clear error", "Windows download also failed" in str(e) and "date/time" in str(e), str(e))
+        check("failed fallback leaves no file", not os.path.exists(os.path.join(work, "b.zip")) and not os.path.exists(os.path.join(work, "b.zip.part")))
+
+        def timeout_err(req, timeout):
+            raise urllib.error.URLError(TimeoutError("timed out"))
+        sp._urlopen = timeout_err
+        calls.clear()
+        sp._win_download = fake_win
+        try:
+            sp._download_file("https://x/y.zip", os.path.join(work, "c.zip"), timeout=5)
+            check("non-certificate error is not rerouted", False)
+        except urllib.error.URLError:
+            check("non-certificate error is not rerouted", calls == [], calls)
+        sp._urlopen = boom
+        sp.os.name = "posix"
+        try:
+            sp._download_file("https://x/y.zip", os.path.join(work, "d.zip"), timeout=5)
+            check("no Windows fallback off Windows", False)
+        except urllib.error.URLError:
+            check("no Windows fallback off Windows", calls == [], calls)
+    finally:
+        sp._urlopen, sp._win_download, sp.os.name = orig
+        shutil.rmtree(work, ignore_errors=True)
+    ctx = sp._ssl_context()
+    check("TLS context verifies certificates", ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname, ctx.verify_mode)
+
     print("\nSUMMARY:", "ALL CHECKS PASSED" if not fails else f"{fails} CHECK(S) FAILED")
     return 1 if fails else 0
 
