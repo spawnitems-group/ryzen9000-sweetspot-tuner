@@ -1,0 +1,820 @@
+"""Hardware controller, persistent BridgeDaemon, native Win32 WHEA parser (exact x2APIC->Core->CCD),
+BIOS snapshot backup/restore, AM5 BIOS manual exporter, and Windows logon/resume auto-apply manager
+(with 15 s Crash Canary + per-core WHEA self-healing) for Ryzen 9000 Sweet-Spot Tuner."""
+import atexit
+import ctypes
+import datetime
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import smart_engine
+import stress_pack
+
+CREATE_NO_WINDOW = 0x08000000
+WORK_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+BRIDGE_EXE = os.path.join(WORK_DIR, "zen5_smu_bridge.exe")
+STRESS_EXE = os.path.join(WORK_DIR, "zen5_stress.exe")
+LOG_FILE = os.path.join(WORK_DIR, "tuner_debug.log")
+STATE_FILE = os.path.join(WORK_DIR, "tuner_state.json")
+VALUES_FILE = os.path.join(WORK_DIR, "sweetspot_values.json")
+BIOS_EXPORT_FILE = os.path.join(WORK_DIR, "BIOS_Manuelle_Werte.txt")
+APPLY_PS1 = os.path.join(WORK_DIR, "apply_sweetspot.ps1")
+APPLY_BAT = os.path.join(WORK_DIR, "apply_sweetspot.bat")
+TASK_NAME = "SpawnItems_Ryzen9000_SweetSpot_Apply"
+REPORT_FILE = os.path.join(WORK_DIR, "zen5_tuning_report.json")
+APP_VERSION = "1.1.1-alpha"
+
+
+class KeepAwake:
+    """Prevents Windows sleep while a multi-hour tuning/check runs (display may still turn off).
+    SetThreadExecutionState is per-thread: use it in the worker thread that runs the job."""
+    ES_CONTINUOUS = 0x80000000
+    ES_SYSTEM_REQUIRED = 0x00000001
+
+    def __enter__(self):
+        if os.name == "nt":
+            try:
+                ctypes.windll.kernel32.SetThreadExecutionState(self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED)
+            except Exception:
+                pass
+        return self
+
+    def __exit__(self, *exc):
+        if os.name == "nt":
+            try:
+                ctypes.windll.kernel32.SetThreadExecutionState(self.ES_CONTINUOUS)
+            except Exception:
+                pass
+        return False
+
+
+def is_admin():
+    if os.name != "nt":
+        return os.geteuid() == 0
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def run_bridge(args, timeout=10):
+    if not os.path.isfile(BRIDGE_EXE):
+        return {"ok": False, "error": "zen5_smu_bridge.exe missing next to the program"}
+    cmd = [BRIDGE_EXE] + [str(a) for a in args]
+    try:
+        p = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout,
+            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        lines = [l.strip() for l in (p.stdout or "").splitlines() if l.strip().startswith("{")]
+        if lines:
+            return json.loads(lines[-1])
+        return {"ok": False, "error": (p.stderr or f"no JSON response (exit {p.returncode})").strip()[:240]}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def detect_cpu_info():
+    return run_bridge(["--info"], timeout=8)
+
+
+_SHARED_DAEMON = None
+
+
+def get_shared_daemon():
+    global _SHARED_DAEMON
+    if _SHARED_DAEMON is None:
+        _SHARED_DAEMON = BridgeDaemon()
+        atexit.register(_SHARED_DAEMON.close)
+    return _SHARED_DAEMON
+
+
+class BridgeDaemon:
+    """Persistent zen5_smu_bridge.exe --daemon client: loads PawnIO + RyzenSMU.bin ONCE for <2 ms polls."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc = None
+        self._ready = False
+
+    def _start_unlocked(self):
+        self._close_unlocked()
+        if not os.path.isfile(BRIDGE_EXE):
+            return False
+        try:
+            self._proc = subprocess.Popen(
+                [BRIDGE_EXE, "--daemon"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, bufsize=1,
+                creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            line = self._proc.stdout.readline() if self._proc.stdout else ""
+            if line and line.strip().startswith("{"):
+                resp = json.loads(line.strip())
+                if resp.get("ok") and resp.get("daemon"):
+                    self._ready = True
+                    return True
+        except Exception:
+            pass
+        self._close_unlocked()
+        return False
+
+    def _close_unlocked(self):
+        p = self._proc
+        self._proc = None
+        self._ready = False
+        if p is not None:
+            try:
+                if p.poll() is None and p.stdin:
+                    p.stdin.write("quit\n")
+                    p.stdin.flush()
+                    p.wait(timeout=1.5)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+
+    def close(self):
+        with self._lock:
+            self._close_unlocked()
+
+    def request(self, cmd_line, fallback_args=None):
+        with self._lock:
+            for _ in range(2):
+                if not self._ready or not self._proc or self._proc.poll() is not None:
+                    if not self._start_unlocked():
+                        break
+                try:
+                    self._proc.stdin.write(cmd_line + "\n")
+                    self._proc.stdin.flush()
+                    line = self._proc.stdout.readline()
+                    if line and line.strip().startswith("{"):
+                        return json.loads(line.strip())
+                except Exception:
+                    pass
+                self._close_unlocked()
+        if fallback_args:
+            return run_bridge(fallback_args)
+        return {"ok": False, "error": "BridgeDaemon unavailable"}
+
+
+# ---------------------------------------------------------------------------
+# Manual AM5 BIOS Exporter & Logon / Sleep-Resume Task Scheduler
+# ---------------------------------------------------------------------------
+def write_bios_manual_file(res, out_path=BIOS_EXPORT_FILE):
+    co = res.get("co") or []
+    tiers = res.get("tiers") or ["Silver"] * len(co)
+    cppc = res.get("cppc_ranks") or [0] * len(co)
+    ccds = res.get("ccds") or [list(range(len(co)))]
+    lim = res.get("limits") or {"ppt_w": 230, "tdc_a": 160, "edc_a": 225}
+    cpu_name = res.get("cpu") or "AMD Ryzen 9 9950X"
+    fmax = float(res.get("fmax_mhz") or 5750)
+
+    lines = [
+        f"====================================================================",
+        f"  {cpu_name} – Verified Sweet-Spot BIOS Values (SpawnItems)",
+        f"  Generated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}",
+        f"  Preset: {res.get('preset', 'balanced')} | Goal: {res.get('goal', 'balanced')}",
+        f"====================================================================",
+        "",
+        "1) PBO Power Limits (Manual):",
+        f"   PPT Limit : {lim['ppt_w']} W  ({int(lim['ppt_w']) * 1000} mW)",
+        f"   TDC Limit : {lim['tdc_a']} A  ({int(lim['tdc_a']) * 1000} mA)",
+        f"   EDC Limit : {lim['edc_a']} A  ({int(lim['edc_a']) * 1000} mA)",
+        "",
+        "2) Per-Core Curve Optimizer (All Negative):",
+    ]
+    for ccd_i, clist in enumerate(ccds):
+        lines.append(f"   --- CCD{ccd_i} ---")
+        for c in clist:
+            if c < len(co):
+                sign = "Negative" if co[c] <= 0 else "Positive"
+                mag = abs(int(co[c]))
+                lines.append(f"   Core {c:2d} : {sign:8s} {mag:2d}   (CPPC #{cppc[c]:2d} · {tiers[c]})")
+    lines += [
+        "",
+        "3) Important Note on PBO Boost Override & Curve Shaper:",
+        f"   Measured Fmax during tuning: {fmax:.0f} MHz.",
+        "   Keep your current BIOS Max Boost Clock Override & Curve Shaper settings unchanged",
+        "   so these verified per-core Curve Optimizer margins remain 100% valid.",
+        "",
+        "4) Where to enter in AM5 BIOS:",
+        "   - Gigabyte AORUS : Tweaker -> Advanced CPU Settings / PBO -> Advanced -> Curve Optimizer (Per Core)",
+        "   - ASUS ROG/TUF   : Extreme Tweaker -> Precision Boost Overdrive -> Curve Optimizer -> Per Core",
+        "   - MSI MAG/MPG    : OC -> Advanced CPU Configuration -> AMD Overclocking -> PBO -> Curve Optimizer",
+        "   - ASRock         : Advanced -> AMD Overclocking -> Precision Boost Overdrive -> Curve Optimizer",
+        "",
+        "Tip: If you enter these values directly in BIOS, you do NOT need the Windows logon task!",
+        "",
+    ]
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return out_path
+
+
+def write_result_report(res, out_path=None):
+    """Compact JSON the tester can post back (no personal data: CPU, BIOS-independent results only)."""
+    out_path = out_path or REPORT_FILE
+    keys = ("cpu", "model_key", "preset", "goal", "co", "edges", "edge_kinds", "cppc_ranks", "tiers",
+            "bios_co_snapshot", "bios_limits_snapshot", "limits", "fmax_mhz", "gain_pct", "watt_delta",
+            "temp_delta", "elapsed_min", "whea_count", "validated_min", "validation_backoffs",
+            "engine_version", "limits_writable", "stable")
+    rep = {k: res.get(k) for k in keys}
+    rep["app_version"] = APP_VERSION
+    rep["generated"] = datetime.datetime.now().isoformat(timespec="seconds")
+    rep["baseline"] = res.get("baseline")
+    rep["final"] = res.get("final")
+    try:
+        smart_engine.atomic_write_json(out_path, rep)
+    except OSError:
+        pass
+    return out_path
+
+
+def install_autostart(res, work_dir=WORK_DIR):
+    """Installs a silent Windows logon + sleep-resume task with 15 s Crash Canary & per-core WHEA self-healing."""
+    co = res.get("co") or []
+    lim = res.get("limits") or {"ppt_w": 230, "tdc_a": 160, "edc_a": 225}
+    smart_engine.atomic_write_json(VALUES_FILE, {
+        "cpu": res.get("cpu") or "AMD Ryzen 9 9950X",
+        "model_key": res.get("model_key") or "9950X",
+        "co": co,
+        "limits": lim,
+        "bios_co_snapshot": res.get("bios_co_snapshot"),
+        "bios_limits_snapshot": res.get("bios_limits_snapshot"),
+        "preset": res.get("preset", "balanced"),
+        "goal": res.get("goal", "balanced"),
+        "limits_writable": bool(res.get("limits_writable", True)),
+        "field_backoffs": 0,
+        "crash_count": 0,
+        "last_apply": datetime.datetime.now().isoformat(),
+    })
+
+    ps1 = r"""# SpawnItems Ryzen 9000 Sweet-Spot - silent logon / sleep-resume applier (v1.1.0)
+# Safety model (SMU values are volatile: after ANY reboot the BIOS values are active again):
+#  1) Crash canary: if the previous apply did not finish (crash within 20 s of applying), this boot applies
+#     NOTHING and all cores are backed off by +1 for the next boot. 3 canary hits -> auto-apply disabled.
+#  2) WHEA 18/19 since last apply -> the attributed core is backed off by +2.
+#  3) Unexpected shutdown (Kernel-Power 41) without WHEA attribution -> all cores +1 (max 3 field back-offs,
+#     then auto-apply disables itself and the user is asked to re-validate in the app).
+$ErrorActionPreference = 'SilentlyContinue'
+$dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$bridge = Join-Path $dir 'zen5_smu_bridge.exe'
+$valsPath = Join-Path $dir 'sweetspot_values.json'
+$canary = Join-Path $dir '.apply_canary'
+$logPath = Join-Path $dir 'apply_log.txt'
+function Log($m) { Add-Content -Path $logPath -Value ("[" + (Get-Date).ToString("s") + "] " + $m) }
+function Save($d) { [IO.File]::WriteAllText($valsPath, ($d | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding $false)) }
+if (-not (Test-Path $bridge) -or -not (Test-Path $valsPath)) { exit 0 }
+$data = [IO.File]::ReadAllText($valsPath) | ConvertFrom-Json
+if ($data.disabled) { Log "auto-apply disabled (re-validate in the app)"; exit 0 }
+if ($null -eq $data.field_backoffs) { $data | Add-Member -NotePropertyName field_backoffs -NotePropertyValue 0 -Force }
+if ($null -eq $data.crash_count) { $data | Add-Member -NotePropertyName crash_count -NotePropertyValue 0 -Force }
+
+function BackoffAll($why) {
+    for ($i = 0; $i -lt $data.co.Count; $i++) { $data.co[$i] = [Math]::Min(0, [int]$data.co[$i] + 1) }
+    $data.field_backoffs = [int]$data.field_backoffs + 1
+    Log ("all cores +1 (" + $why + "), field back-offs = " + $data.field_backoffs)
+    if ([int]$data.field_backoffs -ge 3) {
+        $data | Add-Member -NotePropertyName disabled -NotePropertyValue $true -Force
+        Log "3 field back-offs reached -> auto-apply disabled until re-validated"
+    }
+}
+
+# 1) Crash canary
+if (Test-Path $canary) {
+    Remove-Item $canary -Force
+    $data.crash_count = [int]$data.crash_count + 1
+    BackoffAll "previous apply did not complete"
+    if ([int]$data.crash_count -ge 3) { $data | Add-Member -NotePropertyName disabled -NotePropertyValue $true -Force }
+    $data.last_apply = (Get-Date).ToString("o")
+    Save $data
+    exit 0
+}
+
+# 2) WHEA 18/19 since last apply (exact core attribution)
+$wheaHit = $false
+if ($data.last_apply) {
+    $sinceDt = [DateTime]::Parse($data.last_apply)
+    $sinceUtc = $sinceDt.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+    $wraw = & $bridge --whea-since $sinceUtc
+    try {
+        $wj = $wraw | ConvertFrom-Json
+        if ($wj.ok -and $wj.whea.Count -gt 0) {
+            foreach ($h in $wj.whea) {
+                $cid = [int]$h.core
+                if ($cid -ge 0 -and $cid -lt $data.co.Count) {
+                    $data.co[$cid] = [Math]::Min(0, ([int]$data.co[$cid]) + 2)
+                    $wheaHit = $true
+                    Log ("WHEA on core " + $cid + " -> +2 = " + $data.co[$cid])
+                }
+            }
+        }
+    } catch {}
+    # 3) Unexpected shutdown without WHEA attribution
+    if (-not $wheaHit) {
+        $kp = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Power'; Id=41; StartTime=$sinceDt} -MaxEvents 5
+        if ($kp) { BackoffAll "unexpected shutdown (Kernel-Power 41)" }
+    }
+    if ($data.disabled) { $data.last_apply = (Get-Date).ToString("o"); Save $data; exit 0 }
+}
+
+# 4) Apply under crash canary
+Set-Content -Path $canary -Value (Get-Date).ToString("o") -Encoding ascii
+$coCsv = ($data.co -join ',')
+$r1 = & $bridge --set-co-all $coCsv
+if ($data.limits_writable -ne $false -and $data.limits) {
+    $r2 = & $bridge --set-limits ([int]$data.limits.ppt_w) ([int]$data.limits.tdc_a) ([int]$data.limits.edc_a)
+}
+Start-Sleep -Seconds 20
+Remove-Item $canary -Force
+$data.crash_count = 0
+$data.last_apply = (Get-Date).ToString("o")
+Save $data
+Log ("applied CO " + $coCsv + " | " + $r1)
+"""
+    with open(APPLY_PS1, "w", encoding="utf-8") as f:
+        f.write(ps1)
+    with open(APPLY_BAT, "w", encoding="ascii") as f:
+        f.write(f'@echo off\npowershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{APPLY_PS1}"\n')
+
+    if os.name != "nt":
+        return False
+    xml = f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><Delay>PT5S</Delay></LogonTrigger>
+    <EventTrigger>
+      <Enabled>true</Enabled>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="System"&gt;&lt;Select Path="System"&gt;*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+      <Delay>PT3S</Delay>
+    </EventTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT3M</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>powershell.exe</Command>
+      <Arguments>-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{APPLY_PS1}"</Arguments>
+    </Exec>
+  </Actions>
+</Task>"""
+    xml_path = os.path.join(work_dir, "_task_register.xml")
+    try:
+        with open(xml_path, "w", encoding="utf-16") as f:
+            f.write(xml)
+        r = subprocess.run(
+            ["schtasks", "/Create", "/TN", TASK_NAME, "/XML", xml_path, "/F"],
+            capture_output=True, text=True, timeout=15, creationflags=CREATE_NO_WINDOW,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+    finally:
+        try:
+            if os.path.exists(xml_path):
+                os.remove(xml_path)
+        except OSError:
+            pass
+
+
+def remove_autostart():
+    if os.name != "nt":
+        return True
+    try:
+        r = subprocess.run(
+            ["schtasks", "/Delete", "/TN", TASK_NAME, "/F"],
+            capture_output=True, text=True, timeout=10, creationflags=CREATE_NO_WINDOW,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def has_autostart():
+    if os.name != "nt":
+        return False
+    try:
+        r = subprocess.run(
+            ["schtasks", "/Query", "/TN", TASK_NAME],
+            capture_output=True, text=True, timeout=8, creationflags=CREATE_NO_WINDOW,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Hardware Controller (BridgeDaemon + Stress Runners + BIOS Restore)
+# ---------------------------------------------------------------------------
+class AutoTuner:
+    def __init__(
+        self,
+        preset="balanced",
+        goal="balanced",
+        co_floor=-50,
+        thermal_cap_c=90,
+        power_mode="auto",
+        manual_limits=None,
+        use_prime95=True,
+        use_ycruncher=True,
+        weak_first=True,
+        autostart=True,
+        log_cb=None,
+        progress_cb=None,
+        tele_cb=None,
+        core_cb=None,
+    ):
+        self.preset = preset
+        self.goal = goal
+        self.co_floor = co_floor
+        self.thermal_cap_c = thermal_cap_c
+        self.power_mode = power_mode
+        self.manual_limits = manual_limits
+        self.use_prime95 = use_prime95
+        self.use_ycruncher = use_ycruncher
+        self.weak_first = weak_first
+        self.autostart = autostart
+
+        self._log_cb = log_cb
+        self._progress_cb = progress_cb
+        self._tele_cb = tele_cb
+        self._core_cb = core_cb
+        self.stop_event = threading.Event()
+        self._daemon = BridgeDaemon()
+        atexit.register(self._daemon.close)
+
+        self.smt_stride = 2
+        self.limits_writable = True
+        self.cppc_ranks = []
+        self.bios_co_snapshot = []
+        self.bios_limits_snapshot = None
+        self.result_plain = None
+
+    def close(self):
+        self._daemon.close()
+
+    def stop(self):
+        self.stop_event.set()
+
+    def is_aborted(self):
+        return self.stop_event.is_set()
+
+    def log(self, msg):
+        try:
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {msg}\n")
+        except OSError:
+            pass
+        if self._log_cb:
+            self._log_cb(msg)
+
+    def progress(self, frac, phase, eta_s):
+        if self._progress_cb:
+            self._progress_cb(frac, phase, eta_s)
+
+    def core_update(self, info):
+        if self._core_cb:
+            self._core_cb(info)
+
+    def status(self, fast=True):
+        cmd = "status_fast" if fast else "status"
+        fb = ["--status-fast"] if fast else ["--status"]
+        st = self._daemon.request(cmd, fallback_args=fb)
+        if st.get("ok") and self._tele_cb:
+            self._tele_cb(st)
+        return st
+
+    def apply_co_core(self, core_id, val):
+        r = self._daemon.request(f"set_co {int(core_id)} {int(val)}", fallback_args=["--set-co", str(core_id), str(val)])
+        return bool(r.get("ok"))
+
+    def apply_co_all(self, vec):
+        csv = ",".join(str(int(v)) for v in vec)
+        r = self._daemon.request(f"set_co_all {csv}", fallback_args=["--set-co-all", csv])
+        return bool(r.get("ok"))
+
+    def set_limits(self, ppt_w, tdc_a, edc_a):
+        r = self._daemon.request(
+            f"set_limits {int(ppt_w)} {int(tdc_a)} {int(edc_a)}",
+            fallback_args=["--set-limits", str(int(ppt_w)), str(int(tdc_a)), str(int(edc_a))],
+        )
+        return bool(r.get("ok"))
+
+    def reset_defaults(self, limits=None):
+        lim = limits or smart_engine.STOCK_LIMITS
+        r = self._daemon.request(
+            f"reset {int(lim[0])} {int(lim[1])} {int(lim[2])}",
+            fallback_args=["--reset", str(int(lim[0])), str(int(lim[1])), str(int(lim[2]))],
+        )
+        return bool(r.get("ok"))
+
+    def restore_bios_snapshot(self):
+        """Restores exact starting BIOS CO & PPT/TDC/EDC limits captured before tuning."""
+        co = self.bios_co_snapshot
+        lim = self.bios_limits_snapshot
+        if not co:
+            try:
+                p = smart_engine.read_json(os.path.join(WORK_DIR, "cpu_profile.json"))
+                co = p.get("bios_co_snapshot") or []
+                bl = p.get("bios_limits_snapshot")
+                if isinstance(bl, list) and len(bl) == 3:
+                    lim = tuple(int(x) for x in bl)
+            except Exception:
+                pass
+        ok1 = self.apply_co_all(co) if co else self.reset_defaults()
+        ok2 = self.set_limits(*lim) if (lim and self.limits_writable and min(lim) > 0) else True
+        return ok1 and ok2
+
+    def check_whea_since(self, epoch_ts):
+        iso = datetime.datetime.fromtimestamp(float(epoch_ts), tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        r = self._daemon.request(f"whea_since {iso}", fallback_args=["--whea-since", iso])
+        if r.get("ok") and isinstance(r.get("whea"), list):
+            return r["whea"]
+        return []
+
+    def run_stress(self, mode="full", core=0, seconds=10.0, smt=False, threads=None, sample_cb=None):
+        if not os.path.isfile(STRESS_EXE):
+            return {"ok": False, "reason": "zen5_stress.exe missing"}
+        cmd = [STRESS_EXE, "--mode", str(mode), "--core", str(int(core)), "--seconds", f"{float(seconds):.1f}"]
+        if threads is not None and int(threads) > 0:
+            cmd += ["--threads", str(int(threads))]
+        if smt:
+            cmd.append("--smt")
+
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        t0 = time.monotonic()
+        while proc.poll() is None:
+            if self.stop_event.is_set():
+                proc.terminate()
+                return {"ok": False, "aborted": True, "reason": "Stopped by user"}
+            if time.monotonic() - t0 > float(seconds) + 45.0:
+                proc.kill()
+                return {"ok": False, "reason": "zen5_stress timeout/hang"}
+            st = self.status(fast=True)
+            if sample_cb and st.get("ok"):
+                sample_cb(st)
+            time.sleep(0.75)
+
+        out = proc.stdout.read() if proc.stdout else ""
+        lines = [l.strip() for l in out.splitlines() if l.strip().startswith("{")]
+        if lines:
+            try:
+                res = json.loads(lines[-1])
+                if res.get("eff_mhz", 0) > 1000 and self._tele_cb:
+                    self._tele_cb({"max_mhz": res["eff_mhz"]})
+                return res
+            except Exception:
+                pass
+        return {"ok": False, "reason": f"zen5_stress exit {proc.returncode}"}
+
+    def run_prime95(self, core_id, seconds):
+        return stress_pack.run_prime95_core(
+            WORK_DIR, core_id, seconds, stop_event=self.stop_event,
+            log_cb=self.log, smt_stride=self.smt_stride,
+        )
+
+    def run_ycruncher(self, core_id, seconds):
+        return stress_pack.run_ycruncher_core(
+            WORK_DIR, core_id, seconds, stop_event=self.stop_event,
+            log_cb=self.log, smt_stride=self.smt_stride,
+        )
+
+    # ------------------------------------------------------------------ Public Workflows
+    def run_tuning(self):
+        try:
+            with open(LOG_FILE, "w", encoding="utf-8") as f:
+                f.write(f"=== Ryzen 9000 Sweet-Spot Tuner v{APP_VERSION} ({datetime.datetime.now().isoformat()}) ===\n")
+        except OSError:
+            pass
+
+        info = detect_cpu_info()
+        if not info.get("is_supported"):
+            raise RuntimeError(
+                f"v1.1 currently supports AMD Ryzen 9 9950X (detected: {info.get('brand', 'unknown')}). "
+                "More Ryzen 9000 CPUs follow one by one after silicon verification."
+            )
+        if not info.get("pawnio_ready"):
+            raise RuntimeError(info.get("pawnio_error") or "PawnIO driver / RyzenSMU.bin not ready.")
+
+        model_key = info.get("model_key") or "9950X"
+        self.smt_stride = int(info.get("smt_stride") or 2)
+        self.limits_writable = bool(info.get("pm_layout_known", False)) and bool(info.get("pm_ok", False))
+        if not self.limits_writable:
+            self.log(
+                f"[WARN] PM table {info.get('pm_version')} is not a verified layout -> CO-only mode "
+                "(PPT/TDC/EDC stay as set in BIOS). Please report your BIOS version + zen5_probe report."
+            )
+        self.cppc_ranks = [int(x) for x in (info.get("cppc_ranks") or [])]
+        self.bios_co_snapshot = [int(x) for x in (info.get("bios_co") or [])]
+        self.bios_limits_snapshot = (
+            int(round(float(info.get("ppt_limit_w") or 0))),
+            int(round(float(info.get("tdc_limit_a") or 0))),
+            int(round(float(info.get("edc_limit_a") or 0))),
+        )
+        if min(self.bios_limits_snapshot) <= 0:
+            self.bios_limits_snapshot = tuple(smart_engine.STOCK_LIMITS)  # display only; limits stay untouched
+        ccds = [c["cores"] for c in (info.get("ccds") or []) if c.get("cores")]
+        fmax_mhz = float(info.get("fmax_mhz") or 5750.0)
+
+        self.log(
+            f"[i] CPU: {info.get('brand')} | SMU: {info.get('smu_version')} | "
+            f"PM Table: {info.get('pm_version')} | AVX-512: {'YES' if info.get('has_avx512') else 'NO'} | "
+            f"Fmax: {fmax_mhz:.0f} MHz | BIOS Limits: {self.bios_limits_snapshot}"
+        )
+
+        eng = smart_engine.SmartEngine(
+            hw=self,
+            work_dir=WORK_DIR,
+            model_key=model_key,
+            preset=self.preset,
+            goal=self.goal,
+            co_floor=self.co_floor,
+            thermal_cap_c=self.thermal_cap_c,
+            power_mode=self.power_mode,
+            manual_limits=self.manual_limits,
+            use_prime95=self.use_prime95,
+            use_ycruncher=self.use_ycruncher,
+            weak_first=self.weak_first,
+            ccds=ccds or None,
+            bios_co=self.bios_co_snapshot or None,
+            bios_limits=self.bios_limits_snapshot,
+            fmax_mhz=fmax_mhz,
+            limits_writable=self.limits_writable,
+            smt_stride=self.smt_stride,
+        )
+        res = None
+        try:
+            with KeepAwake():
+                res = eng.search()
+        finally:
+            # Never leave a half-tested (possibly too aggressive) CO active: unless the run finished
+            # stable, restore the exact pre-tuning BIOS CO + limits captured at the start.
+            if not (res and res.get("ok") and res.get("stable")):
+                ok_r = self.restore_bios_snapshot()
+                self.log("[SAFE] Restored pre-tuning BIOS CO/limits." if ok_r else "[WARN] Could not restore BIOS snapshot - reboot to return to BIOS values.")
+        self.result_plain = res
+
+        if res.get("ok") and res.get("stable"):
+            bios_path = write_bios_manual_file(res)
+            self.log(f"[OK] Saved manual AM5 BIOS table -> {os.path.basename(bios_path)}")
+            if self.autostart:
+                ok_task = install_autostart(res, WORK_DIR)
+                self.log("[OK] Registered silent Windows logon & sleep-resume task (Crash Canary + WHEA Self-Healing)." if ok_task
+                         else "[WARN] Could not register Windows Task Scheduler entry (run as Administrator).")
+            else:
+                smart_engine.atomic_write_json(VALUES_FILE, {
+                    "cpu": res["cpu"], "model_key": res["model_key"],
+                    "co": res["co"], "limits": res["limits"],
+                    "bios_co_snapshot": res["bios_co_snapshot"],
+                    "bios_limits_snapshot": res["bios_limits_snapshot"],
+                    "preset": self.preset, "goal": self.goal,
+                    "limits_writable": bool(res.get("limits_writable", True)),
+                    "field_backoffs": 0, "crash_count": 0,
+                    "last_apply": datetime.datetime.now().isoformat(),
+                })
+            smart_engine.atomic_write_json(STATE_FILE, {
+                "phase": "completed", "result_plain": res, "saved_at": datetime.datetime.now().isoformat(),
+            })
+            write_result_report(res)
+        return res
+
+    def run_check(self, mode="stock", custom_co=None, custom_limits=None, minutes=5):
+        """Standalone stability check (stock / tuned / current / custom) with automatic restore."""
+        info = detect_cpu_info()
+        if not info.get("is_supported"):
+            raise RuntimeError(f"Unsupported CPU: {info.get('brand', 'unknown')}.")
+        n_cores = int(info.get("physical_cores") or 16)
+        self.smt_stride = int(info.get("smt_stride") or 2)
+        self.log(f"=== Zen 5 Stability Check ({mode}, {minutes} min) ===")
+
+        self.limits_writable = bool(info.get("pm_layout_known", False))
+        st_now = self.status(fast=False) or {}
+        prev_limits = (
+            int(round(float(st_now.get("ppt_limit_w") or 230))),
+            int(round(float(st_now.get("tdc_limit_a") or 160))),
+            int(round(float(st_now.get("edc_limit_a") or 225))),
+        )
+        rb = self._daemon.request("get_co", fallback_args=["--get-co"])
+        prev_co = [int(x) for x in rb["co"]] if (rb.get("ok") and isinstance(rb.get("co"), list)) else [0] * n_cores
+
+        target_co = [0] * n_cores
+        target_lim = smart_engine.STOCK_LIMITS
+        if mode == "current":
+            target_co = list(prev_co)
+            target_lim = prev_limits
+        elif mode == "tuned":
+            try:
+                v = smart_engine.read_json(VALUES_FILE)
+                target_co = [int(x) for x in v["co"]]
+                lim = v["limits"]
+                target_lim = (int(lim["ppt_w"]), int(lim["tdc_a"]), int(lim["edc_a"]))
+            except Exception:
+                self.result_plain = {"ok": None, "check": True, "mode": mode, "why": "No saved tuned values found."}
+                return self.result_plain
+        elif mode == "custom":
+            target_co = list(custom_co or [0] * n_cores)
+            target_lim = tuple(custom_limits or prev_limits)
+
+        self.apply_co_all(target_co)
+        self.set_limits(*target_lim)
+        self.log(f"[CHECK] Testing CO {target_co} | {target_lim[0]}W / {target_lim[1]}A / {target_lim[2]}A ...")
+
+        total_s = max(60, int(minutes) * 60)
+        # Per-core work dominates (CO instability is a per-core, light-load problem): 70 % per core,
+        # split into boost_trap (light 1T at Fmax) + full mix; 12 % core hopping; 18 % all-core.
+        per_core_s = max(10, int((total_s * 0.70) / n_cores))
+        hop_s = max(20, int(total_s * 0.12))
+        all_core_s = max(20, int(total_s * 0.18))
+        t0 = time.time()
+        max_temp = 0.0
+        why = ""
+        ok = True
+
+        awake = KeepAwake().__enter__()
+        try:
+            for c in range(n_cores):
+                if self.stop_event.is_set():
+                    ok, why = None, "Stopped by user"
+                    break
+                self.progress(c / (n_cores + 3.0), "hardening", max(0, total_s - int(time.time() - t0)))
+                self.core_update({"id": c, "ccd": 0 if c < 8 else 1, "co": target_co[c], "status": "testing"})
+                samples = []
+                r = self.run_stress(mode="boost_trap", core=c, seconds=max(5, per_core_s * 0.4), sample_cb=lambda s: samples.append(s))
+                if r.get("ok"):
+                    r = self.run_stress(mode="full", core=c, seconds=max(5, per_core_s * 0.6), sample_cb=lambda s: samples.append(s))
+                for s in samples:
+                    max_temp = max(max_temp, float(s.get("tdie_c") or 0.0))
+                if not r.get("ok"):
+                    ok, why = False, f"Core {c} failed {r.get('failed_stage') or r.get('reason')}"
+                    self.core_update({"id": c, "ccd": 0 if c < 8 else 1, "co": target_co[c], "status": "adjusted"})
+                    break
+                whea = self.check_whea_since(t0)
+                if whea:
+                    ok, why = False, whea[0]["summary"]
+                    break
+                self.core_update({"id": c, "ccd": 0 if c < 8 else 1, "co": target_co[c], "status": "done"})
+
+            if ok:
+                self.progress(0.76, "hardening", max(0, total_s - int(time.time() - t0)))
+                r_hop = self.run_stress(mode="core_hop", core=-1, seconds=hop_s)
+                if not r_hop.get("ok"):
+                    ok, why = False, f"Cross-CCD Core-Hopping failed: {r_hop.get('failed_stage') or r_hop.get('reason')}"
+                elif self.check_whea_since(t0):
+                    ok, why = False, self.check_whea_since(t0)[0]["summary"]
+
+            if ok:
+                self.progress(0.88, "hardening", max(0, total_s - int(time.time() - t0)))
+                samples = []
+                r_all = self.run_stress(mode="full", core=-1, seconds=all_core_s, smt=True, sample_cb=lambda s: samples.append(s))
+                for s in samples:
+                    max_temp = max(max_temp, float(s.get("tdie_c") or 0.0))
+                if not r_all.get("ok"):
+                    ok, why = False, f"All-core AVX-512 check failed: {r_all.get('failed_stage') or r_all.get('reason')}"
+                elif self.check_whea_since(t0):
+                    ok, why = False, self.check_whea_since(t0)[0]["summary"]
+        finally:
+            awake.__exit__(None, None, None)
+            if mode in ("tuned", "current") and ok:
+                self.apply_co_all(target_co)
+                self.set_limits(*target_lim)
+            else:
+                self.apply_co_all(prev_co)
+                self.set_limits(*prev_limits)
+
+        self.progress(1.0 if ok else 0.0, "completed" if ok else "baseline", 0)
+        self.result_plain = {
+            "ok": ok, "check": True, "mode": mode, "minutes": minutes,
+            "co": target_co,
+            "limits": {"ppt_w": target_lim[0], "tdc_a": target_lim[1], "edc_a": target_lim[2]},
+            "max_temp": round(max_temp, 1), "why": why,
+        }
+        return self.result_plain
+
+    def keep_checked_values(self):
+        r = self.result_plain
+        if not r or not r.get("ok"):
+            return False
+        self.apply_co_all(r["co"])
+        lim = r["limits"]
+        self.set_limits(lim["ppt_w"], lim["tdc_a"], lim["edc_a"])
+        if self.autostart:
+            install_autostart(r, WORK_DIR)
+        write_bios_manual_file(r)
+        return True

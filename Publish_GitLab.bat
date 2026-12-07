@@ -1,0 +1,101 @@
+@echo off
+rem Publishes the Ryzen 9000 Sweet-Spot Tuner to GitLab.
+rem   1. Makes sure the build matches the current source (otherwise runs Build_Windows.bat automatically).
+rem      Build_Windows.bat is the ONLY place that creates the release ZIP + SHA256 -> no duplicate packaging.
+rem   2. Pushes the public source tree (no binaries, no internal test notes) to GitLab via Portable_Release\.
+rem   3. Opens the GitLab "New release" page and the release folder with ZIP + SHA256SUMS.
+chcp 65001 >nul
+setlocal
+cd /d "%~dp0"
+set "REPO=https://gitlab.com/spawnitems-group/ryzen9000-sweetspot-tuner"
+set "NAME=Ryzen9000_SweetSpot_Tuner"
+
+for /f "tokens=2 delims==" %%v in ('findstr /b /c:"APP_VERSION = " app_ui.py') do set "VER=%%~v"
+set "VER=%VER: =%"
+set "VER=%VER:"=%"
+set "NOTESVER=%VER:-alpha=%"
+set "NOTESVER=%NOTESVER:-beta=%"
+set "PKG=release\Ryzen9000-SweetSpot-Tuner-%VER%-windows.zip"
+set "SUMS=release\SHA256SUMS_%VER%.txt"
+echo === Publish %VER% to %REPO% ===
+
+where git >nul 2>&1
+if errorlevel 1 (
+    echo FEHLER: git nicht gefunden. Bitte Git for Windows installieren.
+    pause
+    exit /b 1
+)
+
+rem ---- 1) Build up to date? (app exe newer than every .py, engines newer than their .cpp, ZIP newer than exe)
+powershell -NoProfile -Command ^
+  "$exe='%NAME%.exe'; $pkg='%PKG%';" ^
+  "if (-not (Test-Path $exe) -or -not (Test-Path '_internal') -or -not (Test-Path $pkg) -or -not (Test-Path '%SUMS%')) { exit 1 }" ^
+  "$t=(Get-Item $exe).LastWriteTime; $newestPy=(Get-ChildItem *.py | Sort-Object LastWriteTime | Select-Object -Last 1).LastWriteTime;" ^
+  "if ($t -lt $newestPy) { exit 1 }" ^
+  "if ((Get-Item zen5_stress.exe).LastWriteTime -lt (Get-Item zen5_stress.cpp).LastWriteTime) { exit 1 }" ^
+  "if ((Get-Item zen5_smu_bridge.exe).LastWriteTime -lt (Get-Item zen5_smu_bridge.cpp).LastWriteTime) { exit 1 }" ^
+  "if ((Get-Item $pkg).LastWriteTime -lt $t) { exit 1 }; exit 0"
+if errorlevel 1 (
+    echo Build fehlt oder ist aelter als der Quellcode - starte Build_Windows.bat ...
+    call Build_Windows.bat nopause
+    if errorlevel 1 (
+        echo BUILD FEHLGESCHLAGEN - nichts veroeffentlicht.
+        pause
+        exit /b 1
+    )
+)
+if not exist "%PKG%" (
+    echo FEHLER: %PKG% fehlt nach dem Build.
+    pause
+    exit /b 1
+)
+
+rem ---- 2) Public source tree -> Portable_Release (git working copy)
+if not exist "Portable_Release\.git" git init -b main Portable_Release >nul
+for %%f in (README.md CHANGELOG.md TESTER_GUIDE.md LICENSE .gitignore RELEASE_NOTES_%NOTESVER%.md zen5_tuner_llm_kontextdatei.md) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
+for %%f in (app_ui.py autotuner.py smart_engine.py stress_pack.py preflight.py make_version_info.py) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
+for %%f in (i18n.py i18n_de.py i18n_es.py i18n_fr.py i18n_pt.py i18n_uk.py i18n_zh.py i18n_ja.py i18n_hi.py i18n_ar.py) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
+for %%f in (zen5_smu_bridge.cpp zen5_stress.cpp) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
+for %%f in (Build_Windows.bat Build_Engines.bat Publish_GitLab.bat Start_Tuner.bat Quick_Check.bat verify.ps1) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
+robocopy "tests" "Portable_Release\tests" *.py *.cpp /XD __pycache__ /NFL /NDL /NJH /NJS /NP >nul
+robocopy "probe" "Portable_Release\probe" *.cpp *.bat *.md /NFL /NDL /NJH /NJS /NP >nul
+robocopy "alpha_test" "Portable_Release\alpha_test" *.bat *.md /NFL /NDL /NJH /NJS /NP >nul
+
+cd Portable_Release
+git rm -q --cached *.exe 2>nul
+del /q *.exe 2>nul
+git remote get-url gitlab >nul 2>&1 || git remote add gitlab %REPO%.git
+git add -A
+git commit -q -m "%VER%: see CHANGELOG.md / RELEASE_NOTES_%NOTESVER%.md" 2>nul
+git push gitlab HEAD:main
+if errorlevel 1 (
+    echo.
+    echo Hochladen abgelehnt.
+    choice /c JN /m "Inhalt auf GitLab durch deinen lokalen Stand ersetzen"
+    if errorlevel 2 (
+        cd ..
+        exit /b 1
+    )
+    git push --force gitlab HEAD:main
+    if errorlevel 1 (
+        echo Hochladen fehlgeschlagen - siehe Meldung oben.
+        cd ..
+        pause
+        exit /b 1
+    )
+)
+cd ..
+
+rem ---- 3) Release page
+echo.
+type "%SUMS%"
+echo.
+echo Quellcode ist hochgeladen. Jetzt im Browser (Seite oeffnet sich):
+echo   1. Tag "%VER%" eintragen, Titel "Ryzen 9000 Sweet-Spot Tuner %VER%"
+echo   2. Inhalt von RELEASE_NOTES_%NOTESVER%.md als Beschreibung einfuegen
+echo   3. %PKG% hochladen und den Inhalt von %SUMS% darunter einfuegen
+echo.
+echo VOR dem Veroeffentlichen: die zip auf https://www.virustotal.com hochladen und den Link in die Release-Notes setzen.
+start "" "%REPO%/-/releases/new"
+start "" explorer "%~dp0release"
+pause
