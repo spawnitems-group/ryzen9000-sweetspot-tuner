@@ -103,9 +103,9 @@ Tester instructions: see [TESTER_GUIDE.md](TESTER_GUIDE.md).
 | Script | Purpose |
 |---|---|
 | `verify.ps1` | Python syntax, offline 9950X simulation, kernel fault injection (if g++ exists) |
-| `Build_Engines.bat` | Rebuild `zen5_smu_bridge.exe` / `zen5_stress.exe` (MinGW-w64 g++ ≥ 12) + kernel self-test |
+| `Build_Engines.bat` | Rebuild `zen5_smu_bridge.exe` / `zen5_stress.exe` (MinGW-w64 g++ ≥ 12, `windres` for version info + manifest) + kernel self-test |
 | `Build_Windows.bat` | Verify → engines → PyInstaller one-folder EXE → tester ZIP + SHA256 in `release\` (the only place that packages) |
-| `Publish_GitLab.bat` | Rebuilds if anything is out of date, pushes the public source tree to GitLab, opens the release page with ZIP + SHA256 |
+| `Publish_GitLab.bat` | Rebuilds if anything is out of date, pushes the public source tree to GitLab, opens the release page plus `RELEASE_NOTES_<ver>.md` (RDNA-style template: download link first, `<add VirusTotal link>` / `<paste release/SHA256SUMS_<ver>.txt>` placeholders) and `release\SHA256SUMS_<ver>.txt` in Notepad |
 | `Quick_Check.bat` | Tester step A: version, self-test, AVX-512 on core 0 + 8, bridge `--info` → `quick_check_report.txt` |
 | `python tests/run_sim.py` | Offline simulation (hidden per-core edges, stochastic failures, hang model, crash guard, resume) |
 | `python tests/test_stress_pack.py` | Prime95 / y-cruncher runner judging + live log with fake tools (Linux/macOS) |
@@ -113,6 +113,10 @@ Tester instructions: see [TESTER_GUIDE.md](TESTER_GUIDE.md).
 Simulation result (SmartEngine 1.1.1, 30 silicon samples × 16 cores per preset): Standard and Safest end **0/480 cores below their true edge** (avg. margin +2.7 / +3.9); Maximum ends < 1 % of cores exactly one step below (caught by the field self-healing).
 
 ---
+
+## Antivirus note
+
+The binaries are not code-signed. Generic heuristics can occasionally flag unsigned hardware tools that talk to a kernel driver (v1.1.1 build: 1/63 on VirusTotal, Kaspersky cloud heuristic only, on `zen5_smu_bridge.exe`; fixed by adding version info + manifest and removing dynamic API resolution). Every release lists SHA-256 checksums and a VirusTotal link; the full source is public, and every binary can be rebuilt with `Build_Windows.bat`.
 
 ## Project files
 

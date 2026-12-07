@@ -14,8 +14,17 @@
 //   - Hard safety clamps: CO in [-50, 0] (never positive overvolt), PPT <= 260 W, TDC <= 200 A, EDC <= 260 A.
 
 #define NOMINMAX
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00  // Windows 10+: GetSystemCpuSetInformation is imported directly (no GetProcAddress)
+#endif
 #include <windows.h>
 #include <winevt.h>
+
+// kernel32!GetSystemCpuSetInformation (Windows 10+), imported under a private C name via an asm label:
+// MinGW-w64 <= 11 headers lack the declaration, newer ones have it - this works with both without conflicts.
+extern "C" __declspec(dllimport) BOOL WINAPI zen5_GetSystemCpuSetInformation(
+    PSYSTEM_CPU_SET_INFORMATION Information, ULONG BufferLength, PULONG ReturnedLength, HANDLE Process,
+    ULONG Flags) __asm__("GetSystemCpuSetInformation");
 #include <intrin.h>
 
 #include <algorithm>
@@ -45,7 +54,7 @@ constexpr uint32_t CMD_SET_TDC_LIMIT   = 0x57;  // mA (verified on 9950X)
 constexpr uint32_t CMD_SET_EDC_LIMIT   = 0x58;  // mA (verified on 9950X)
 
 // Hard safety clamps (never positive overvolt, never extreme VRM limits)
-constexpr const char* BRIDGE_VERSION = "1.1.0";
+constexpr const char* BRIDGE_VERSION = "1.1.1";
 constexpr int CO_MIN    = -50;
 constexpr int CO_MAX    = 0;
 constexpr int PPT_MIN_W = 45,  PPT_MAX_W = 260;
@@ -333,11 +342,13 @@ CpuInfo detect_cpu() {
     }
     if (info.ccds.empty()) info.ccds.push_back(CcdTopo{0, 32, {}});
 
-    using FnGetCpuSet = BOOL (WINAPI*)(void*, ULONG, PULONG, HANDLE, ULONG);
-    HMODULE k32 = GetModuleHandleA("kernel32.dll");
-    if (k32) {
-        auto fn = reinterpret_cast<FnGetCpuSet>(reinterpret_cast<void*>(GetProcAddress(k32, "GetSystemCpuSetInformation")));
-        if (fn) {
+    // Direct import (Windows 10+). v1.1.0 resolved it via GetProcAddress, which together with the dynamic
+    // PawnIOLib load made the binary look like an API-hiding stealer to Kaspersky's cloud heuristic.
+    {
+        auto fn = [](void* b, ULONG l, PULONG r, HANDLE p, ULONG f) -> BOOL {
+            return zen5_GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(b), l, r, p, f);
+        };
+        {
             ULONG req = 0;
             fn(nullptr, 0, &req, nullptr, 0);
             if (req > 0 && req <= 131072) {

@@ -30,9 +30,19 @@
 * „cycles“ zählt wieder die tatsächlich geprüften Kernel-Läufe (vorher nur Schritte, z. B. 23 statt 42 512).
 * Alle 12 Modi geprüft: `transients`/`core_hop` absichtlich leerlauflastig, alle anderen Dauerlast.
 
+### Virenscanner-Fehlalarm behoben (VirusTotal, 2026-12-07)
+* **Befund:** ZIP v1.1.1 = 1/63 (nur Kaspersky `VHO:Trojan.Win32.Khalesi.gen`). Ursache war ausschließlich `zen5_smu_bridge.exe`. `zen5_stress.exe` ist sauber (0 Treffer), die Python-DLLs auch, und beim App-EXE gab es bisher keinen Treffer. „VHO“ ist Kasperskys Cloud-Heuristik. Khalesi ist eine Infostealer-Familie, und die Bridge passte ins Muster: statisch gelinkt, gestrippt, ohne Versionsinfo und Manifest, mit dynamischem `LoadLibrary`/`GetProcAddress`, System-/CPU-/Eventlog-Abfragen und Treiberzugriff.
+* **Fixes:**
+  * Beide Engines bekommen Versionsinformationen (Hersteller SpawnItems, Beschreibung, Version, Copyright, Quellcode-Link) und ein Manifest (`asInvoker`, Windows 10+): `zen5_smu_bridge.rc`, `zen5_stress.rc`, `zen5_engines.manifest`. `Build_Engines.bat` bindet sie per `windres` ein und warnt, falls `windres` fehlt.
+  * `GetSystemCpuSetInformation` wird direkt importiert statt per `GetProcAddress` aufgelöst. Die Deklaration läuft über ein asm-Label und ist damit kompatibel mit alten und neuen MinGW-Headern.
+  * Die Bridge wird nicht mehr gestrippt (`-s` entfernt). Bridge-Version 1.1.1.
+* **Publish-Skript:** Die ZIP gilt nur noch als aktuell, wenn sie neuer ist als **jede** Quell-, Ressourcen- und Binärdatei. Vorher hätte die alte, markierte ZIP als aktuell gegolten.
+* **Restrisiko:** Ohne Code-Signatur-Zertifikat lässt sich ein heuristischer Einzeltreffer nie ganz ausschließen. Dann die Datei bei Kaspersky OpenTip zur Neuanalyse einreichen (`opentip.kaspersky.com` → Datei → „Submit to reanalyze“).
+
 ### Build & Veröffentlichung
 * **Neu: `Publish_GitLab.bat`:** prüft, ob EXE, Engines und ZIP zum aktuellen Quellcode passen (sonst automatisch `Build_Windows.bat nopause`), lädt den öffentlichen Quellcode (ohne Binaries, ohne `TEST_PLAN.md`) über `Portable_Release\` nach `gitlab.com/spawnitems-group/ryzen9000-sweetspot-tuner` und öffnet die Release-Seite samt ZIP und SHA256. ZIP und SHA256 entstehen nur in `Build_Windows.bat`.
 * `Build_Windows.bat` akzeptiert `nopause`.
+* **Release-Notes als Vorlage für GitLabs Plain-Text-Editor:** `RELEASE_NOTES_v1.1.1.md` folgt dem Format der RDNA4-Tuner-Releases: ganz oben `**Download:** `<add download link>``, danach `### Untertitel`, fettgedruckte Punkte mit Dateinamen und am Ende `### Checksums & VirusTotal` mit `<add VirusTotal link>` und `<paste release/SHA256SUMS_v1.1.1-alpha.txt>`. `Publish_GitLab.bat` öffnet die Notes und `release\SHA256SUMS_<ver>.txt` im Editor.
 
 ### Verifikation
 * Kernel-Check unverändert 100 % Fehlererkennung (Kernel selbst unverändert).

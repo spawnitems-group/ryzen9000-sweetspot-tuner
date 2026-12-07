@@ -11,15 +11,30 @@ if errorlevel 1 (
     echo ERROR: MinGW-w64 g++ not found in PATH ^(e.g. winget install BrechtSanders.WinLibs.POSIX.UCRT^).
     exit /b 1
 )
-set "FLAGS=-O2 -s -Wall -Wextra -std=c++17 -static -Wa,-muse-unaligned-vector-move"
+set "FLAGS=-O2 -Wall -Wextra -std=c++17 -static -Wa,-muse-unaligned-vector-move"
 
-echo [1/3] zen5_smu_bridge.exe ...
-g++ %FLAGS% zen5_smu_bridge.cpp -o zen5_smu_bridge.exe -lwevtapi
+rem Version info + manifest resources (publisher, purpose, source link). Unsigned, resource-less static
+rem MinGW binaries trigger antivirus heuristics (v1.1.1 bridge: Kaspersky VHO:Trojan.Win32.Khalesi.gen).
+set "RES_B="
+set "RES_S="
+where windres >nul 2>&1
+if errorlevel 1 (
+    echo WARNING: windres not found - engines are built WITHOUT version info/manifest ^(higher AV false-positive risk^).
+) else (
+    windres zen5_smu_bridge.rc -O coff -o zen5_smu_bridge.res.o || exit /b 1
+    windres zen5_stress.rc -O coff -o zen5_stress.res.o || exit /b 1
+    set "RES_B=zen5_smu_bridge.res.o"
+    set "RES_S=zen5_stress.res.o"
+)
+
+echo [1/3] zen5_smu_bridge.exe ^(not stripped^) ...
+g++ %FLAGS% zen5_smu_bridge.cpp %RES_B% -o zen5_smu_bridge.exe -lwevtapi
 if errorlevel 1 exit /b 1
 
 echo [2/3] zen5_stress.exe ^(runtime-dispatched SSE2 / AVX2 / AVX-512F / VNNI^) ...
-g++ %FLAGS% zen5_stress.cpp -o zen5_stress.exe
+g++ %FLAGS% -s zen5_stress.cpp %RES_S% -o zen5_stress.exe
 if errorlevel 1 exit /b 1
+del /q zen5_smu_bridge.res.o zen5_stress.res.o 2>nul
 
 echo [3/3] Kernel fault-injection self-test ...
 g++ -O2 -std=c++17 -DZEN5_STRESS_NO_MAIN -DZEN5_FAULT_TEST tests\kernel_check.cpp -o tests\kernel_check.exe

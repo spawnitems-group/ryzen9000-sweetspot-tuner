@@ -1,0 +1,36 @@
+// Version information + manifest for zen5_smu_bridge.exe (built by Build_Engines.bat via windres).
+// Gives the binary a clear identity (publisher, purpose, source link) - unsigned, resource-less
+// static MinGW binaries are a common source of antivirus heuristic false positives.
+#include <winver.h>
+
+1 VERSIONINFO
+FILEVERSION 1,1,1,0
+PRODUCTVERSION 1,1,1,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "SpawnItems"
+            VALUE "FileDescription", "Ryzen 9000 Sweet-Spot Tuner - SMU bridge (PawnIO RyzenSMU: Curve Optimizer and PBO limits, read-back verified)"
+            VALUE "FileVersion", "1.1.1.0"
+            VALUE "InternalName", "zen5_smu_bridge"
+            VALUE "LegalCopyright", "Copyright (c) 2026 Patrik Mozejko (SpawnItems) - MIT License"
+            VALUE "OriginalFilename", "zen5_smu_bridge.exe"
+            VALUE "ProductName", "Ryzen 9000 Sweet-Spot Tuner"
+            VALUE "ProductVersion", "1.1.1"
+            VALUE "Comments", "Open source: https://gitlab.com/spawnitems-group/ryzen9000-sweetspot-tuner"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+
+1 24 "zen5_engines.manifest"

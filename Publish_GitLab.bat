@@ -3,7 +3,8 @@ rem Publishes the Ryzen 9000 Sweet-Spot Tuner to GitLab.
 rem   1. Makes sure the build matches the current source (otherwise runs Build_Windows.bat automatically).
 rem      Build_Windows.bat is the ONLY place that creates the release ZIP + SHA256 -> no duplicate packaging.
 rem   2. Pushes the public source tree (no binaries, no internal test notes) to GitLab via Portable_Release\.
-rem   3. Opens the GitLab "New release" page and the release folder with ZIP + SHA256SUMS.
+rem   3. Opens RELEASE_NOTES_<ver>.md (plain-Markdown template: download link first, placeholders for
+rem      SHA256 and VirusTotal) and release\SHA256SUMS_<ver>.txt in Notepad, plus the GitLab release page.
 chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
@@ -26,15 +27,15 @@ if errorlevel 1 (
     exit /b 1
 )
 
-rem ---- 1) Build up to date? (app exe newer than every .py, engines newer than their .cpp, ZIP newer than exe)
+rem ---- 1) Build up to date? ZIP + SHA must be newer than EVERY source/resource file and every binary.
 powershell -NoProfile -Command ^
-  "$exe='%NAME%.exe'; $pkg='%PKG%';" ^
-  "if (-not (Test-Path $exe) -or -not (Test-Path '_internal') -or -not (Test-Path $pkg) -or -not (Test-Path '%SUMS%')) { exit 1 }" ^
-  "$t=(Get-Item $exe).LastWriteTime; $newestPy=(Get-ChildItem *.py | Sort-Object LastWriteTime | Select-Object -Last 1).LastWriteTime;" ^
-  "if ($t -lt $newestPy) { exit 1 }" ^
+  "$pkg='%PKG%'; if (-not (Test-Path '%NAME%.exe') -or -not (Test-Path '_internal') -or -not (Test-Path $pkg) -or -not (Test-Path '%SUMS%')) { exit 1 }" ^
+  "$zipT=(Get-Item $pkg).LastWriteTime;" ^
+  "$src=Get-ChildItem -File -Include *.py,*.cpp,*.rc,*.manifest,*.bat,*.md -Path .\*;" ^
+  "$bin=Get-Item '%NAME%.exe','zen5_stress.exe','zen5_smu_bridge.exe';" ^
+  "if (($src + $bin | Sort-Object LastWriteTime | Select-Object -Last 1).LastWriteTime -gt $zipT) { exit 1 }" ^
   "if ((Get-Item zen5_stress.exe).LastWriteTime -lt (Get-Item zen5_stress.cpp).LastWriteTime) { exit 1 }" ^
-  "if ((Get-Item zen5_smu_bridge.exe).LastWriteTime -lt (Get-Item zen5_smu_bridge.cpp).LastWriteTime) { exit 1 }" ^
-  "if ((Get-Item $pkg).LastWriteTime -lt $t) { exit 1 }; exit 0"
+  "if ((Get-Item zen5_smu_bridge.exe).LastWriteTime -lt (Get-Item zen5_smu_bridge.cpp).LastWriteTime) { exit 1 }; exit 0"
 if errorlevel 1 (
     echo Build fehlt oder ist aelter als der Quellcode - starte Build_Windows.bat ...
     call Build_Windows.bat nopause
@@ -55,7 +56,7 @@ if not exist "Portable_Release\.git" git init -b main Portable_Release >nul
 for %%f in (README.md CHANGELOG.md TESTER_GUIDE.md LICENSE .gitignore RELEASE_NOTES_%NOTESVER%.md zen5_tuner_llm_kontextdatei.md) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 for %%f in (app_ui.py autotuner.py smart_engine.py stress_pack.py preflight.py make_version_info.py) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 for %%f in (i18n.py i18n_de.py i18n_es.py i18n_fr.py i18n_pt.py i18n_uk.py i18n_zh.py i18n_ja.py i18n_hi.py i18n_ar.py) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
-for %%f in (zen5_smu_bridge.cpp zen5_stress.cpp) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
+for %%f in (zen5_smu_bridge.cpp zen5_stress.cpp zen5_smu_bridge.rc zen5_stress.rc zen5_engines.manifest) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 for %%f in (Build_Windows.bat Build_Engines.bat Publish_GitLab.bat Start_Tuner.bat Quick_Check.bat verify.ps1) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 robocopy "tests" "Portable_Release\tests" *.py *.cpp /XD __pycache__ /NFL /NDL /NJH /NJS /NP >nul
 robocopy "probe" "Portable_Release\probe" *.cpp *.bat *.md /NFL /NDL /NJH /NJS /NP >nul
@@ -86,16 +87,20 @@ if errorlevel 1 (
 )
 cd ..
 
-rem ---- 3) Release page
+rem ---- 3) Release page: notes template (placeholders) + SHA256 file open in Notepad
 echo.
-type "%SUMS%"
-echo.
-echo Quellcode ist hochgeladen. Jetzt im Browser (Seite oeffnet sich):
-echo   1. Tag "%VER%" eintragen, Titel "Ryzen 9000 Sweet-Spot Tuner %VER%"
-echo   2. Inhalt von RELEASE_NOTES_%NOTESVER%.md als Beschreibung einfuegen
-echo   3. %PKG% hochladen und den Inhalt von %SUMS% darunter einfuegen
-echo.
-echo VOR dem Veroeffentlichen: die zip auf https://www.virustotal.com hochladen und den Link in die Release-Notes setzen.
+echo ================================================================================
+echo  Quellcode ist hochgeladen. Release auf GitLab anlegen (Seite oeffnet sich):
+echo   1. Tag name: %VER%     Release title: Ryzen 9000 Sweet-Spot Tuner %VER%
+echo   2. Release notes: Inhalt von RELEASE_NOTES_%NOTESVER%.md einfuegen (oeffnet sich im Editor)
+echo   3. ^<add download link^>       : ZIP hochladen, Link einsetzen (ganz oben)
+echo      %PKG%
+echo   4. ^<paste release/SHA256SUMS^> : Inhalt von %SUMS% einsetzen (oeffnet sich im Editor)
+echo   5. ^<add VirusTotal link^>     : ZIP UND zen5_smu_bridge.exe auf https://www.virustotal.com pruefen, Link einsetzen
+echo   6. "Create release" - den Release-Link an den Tester schicken
+echo ================================================================================
+start "" notepad "%~dp0RELEASE_NOTES_%NOTESVER%.md"
+start "" notepad "%~dp0%SUMS%"
 start "" "%REPO%/-/releases/new"
 start "" explorer "%~dp0release"
 pause
