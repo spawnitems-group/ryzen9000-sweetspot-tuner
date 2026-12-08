@@ -1,5 +1,30 @@
 # Changelog – Ryzen 9000 Sweet-Spot Tuner
 
+## v1.1.3-alpha (2026-12-08) – Feld-Forensik (28 Logs, 9950X): Hard-Lock-Schleife behoben
+
+**Befund aus 28 echten Feld-Logs (`v1.1.0` + `v1.1.2-alpha`, PDX-Enigma, 9950X, PBO +200 MHz / 5950 MHz, Curve Shaper = Auto):**
+* `Quick_Check.bat` (`v1.1.2-alpha`) war zu 100 % grün (`zen5_stress 2.1.1`, `zen5_smu_bridge 1.1.1`, `165,5 / 164,4 GOPS` auf C0/C8).
+* `[RESUME]` und `Crash Guard` funktionierten zuverlässig, lieferten aber 16+ Hard-Locks bis C7. Gemessene echte CCD0-Wände: `C1=-26`, `C2=-26`, `C4=-50`, `C5=-26`, `C0=-32`, `C3=-47`, `C6=-50` — stark individuell pro Kern, nicht streng linear zum CPPC-Rang.
+* **5 Ursachen eindeutig nachgewiesen:**
+  1. `zen5_stress 2.1.1` (`quick`) übersah echte Zen-5-CO-Wände um bis zu 24 Punkte (32–64 KB L1/L2-Buffer ohne L3/DRAM-Streaming) und marschierte blind bis `-50`.
+  2. `deep_edge` startete **Prime95 SSE vor y-cruncher**. `y-cruncher` fing instabile Kerne fast immer in 1–5 s sauber ab (`0xC0000005` / `ConvolutionFailedException`), während `Prime95` bei 15–24 Punkten Overshoot hart einfror.
+  3. `Crash Guard (+3)` + `EDGE-BACKOFF (+3)` erzeugten eine 4–6-Reboot-Treppe pro engem Kern (`-50 → -47 → -44 → -41 → -38 → -35 → -32 → -29`).
+  4. Lineare Interpolation startete Silver-Kerne (`C5` bei `-34`, `C0` bei `-38`) direkt *unterhalb* ihrer echten Wand (`-26` / `-32`).
+  5. `AutoTuner.log()` schrieb ohne `os.fsync()` → 11 von 28 Logs endeten nach Hard-Locks mit `\x00`-Nullbytes; Step 1/2 loggte geprüfte CO-Stufen nicht mit.
+
+### Fixes (`SmartEngine 1.1.3`, `zen5_stress 2.2.0`, `autotuner.py`, `stress_pack.py`)
+* **Schnelle `y-cruncher`-Probe direkt in Step 1 & Step 2 (`BKT/VT3/SFTv4`, 12–15 s):** Fängt echte Wände wie `-26` / `-32` sauber bei `-29` / `-34` in 1–5 s ab, bevor die Suche jemals `-35..-50` erreicht. Ist `y-cruncher` nicht installiert, geht die gesparte Zeit automatisch in `zen5_stress`.
+* **Reihenfolge gedreht (`deep_edge` & Phase-5-Validierung):** `y-cruncher` läuft jetzt **vor** `Prime95`. `Prime95` sieht nie wieder unbestätigte Werte tief unter der Wand.
+* **Sicherer Start von oben (`-10`, nicht-Anker max. `-15`) + kleinere Schritte (`-5` bis `-25`, `-4` bis `-35`, `-3` darunter):** Kein Kern springt mehr blind in eine Hänger-Zone.
+* **Eskalierender Crash-Guard & schneller AV-Backoff:** `+5` beim ersten Hard-Lock eines Kerns, `+8` bei wiederholtem Lock; `+5` bei sofortigem `y-cruncher`-Absturz (`< 8 s` oder `0xC0000005`). `floor_base_reserve` greift nur noch beim echten `-50`-Floor (Crash-Ceilings erhalten sauber `+reserve + extra + 1`).
+* **`zen5_stress 2.2.0` (`bigmul_int` + `vt3_stream`):** Zwei neue fehlererhaltende Kernel — 128-Bit-Carry-Chain-Multiplikation bei Fmax (`bigmul_int`, BKT-inspiriert) und 16-MB-L2/L3-Streaming mit AVX-512/AVX2-FMA, Cross-Lane-Permute und Readback-Verify (`vt3_stream`, VT3-inspiriert), beide in `quick` und `full`.
+* **Crash-sicheres Logging & Resume-Speedup:** `flush()` + `os.fsync()` nach jeder Logzeile, klares `[PROBE]`/`[BISECT]`-Logging, Phase-2-Referenztakte im Resume-Cache (spart ~25 s pro Resume).
+
+### Verifikation
+* `tests/kernel_check.cpp`: Alle Kernel inkl. `bigmul_int` und `vt3_stream` **100,0 % (45/45)** Fehlerinjektion + 100 % Determinismus.
+* `tests/run_sim.py` (8 Seeds × 3 Presets): **0/128** unsichere Kerne in allen 3 Presets (`Standard` & `Safest` **0** Validierungs-Korrekturen; `148,0 min` vs. UI-Schätzung `154 min`).
+* PDX-Enigma-Siliziummodell (reale CCD0-Grenzen, pessimistischer `quick`-Wert): Hard-Locks sinken von Ø **11,8 → 2,6 (−78 %)**, inkl. Läufen mit **0 Hard-Locks**.
+
 ## v1.1.2-alpha (2026-12-07) – Downloads: Zertifikatsfehler behoben
 
 **Befund (Entwickler-PC, v1.1.1):** „Prime95 download failed: … CERTIFICATE_VERIFY_FAILED … unable to get local issuer certificate“.

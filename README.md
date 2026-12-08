@@ -8,6 +8,19 @@ Automatic **per-core Curve Optimizer** and **PBO power limits (PPT / TDC / EDC)*
 
 ---
 
+## How each CPU model is verified (Remote Silicon Verification)
+
+Because this tool writes directly to AMD's SMU mailbox, **no Ryzen 9000 SKU is ever enabled "blind"**. Every model goes through a strict 4-stage remote verification process with a community hardware volunteer before unlock:
+
+1. **Stage 0 – BIOS Ground-Truth Fingerprint:** Volunteer shares current BIOS PBO/CO settings (kept active as an exact oracle).
+2. **Stage 1 – 100 % Read-Only Probe (`probe/zen5_probe.cpp`, ~6 s):** Contains zero write code; proves the exact CCD/core mask via read-only `0xD5` (`GetDldoPsmMargin`) against the BIOS fingerprint and decodes the BIOS PM-table layout via an idle-vs-load float diff. *(On 9950X this proved `(ccd << 28) | (local << 20)` 16/16 and caught that `(ccd << 24)` silently mirrors CCD0 onto CCD1.)*
+3. **Stage 2 – Crash-Safe Reversible Write Test (`alpha_test/`, ~10 s):** Moves CO **+1 safer** (higher voltage) on CCD0 and CCD1, verifies single-core isolation via `0xD5`, lowers PPT/TDC/EDC by `5 W / 5 A`, verifies in the live PM table, restores exact original values, and runs the first native Zen 5 AVX-512 smoke test.
+4. **Stage 3 – Staged Full Run (`Quick_Check.bat` → Step A 10-min check → Step B full run):** Validates real-world edge search, crash-guard resume, and daily logon/resume self-healing.
+
+Want to help unlock **9950X3D, 9800X3D, 9900X, 9700X, or 9600X**? Open a GitLab Work Item – Stage 1 takes 6 seconds and is provably read-only.
+
+---
+
 ## What it does
 
 1. **Measures every core's real Curve Optimizer edge** – CCD0 and CCD1 independently, no prediction from CPPC rank.

@@ -23,7 +23,7 @@ from i18n import _
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "Ryzen 9000 Sweet-Spot Tuner"
-APP_VERSION = "v1.1.2-alpha"
+APP_VERSION = "v1.1.3-alpha"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/ryzen9000-sweetspot-tuner"

@@ -26,7 +26,7 @@ APPLY_PS1 = os.path.join(WORK_DIR, "apply_sweetspot.ps1")
 APPLY_BAT = os.path.join(WORK_DIR, "apply_sweetspot.bat")
 TASK_NAME = "SpawnItems_Ryzen9000_SweetSpot_Apply"
 REPORT_FILE = os.path.join(WORK_DIR, "zen5_tuning_report.json")
-APP_VERSION = "1.1.2-alpha"
+APP_VERSION = "1.1.3-alpha"
 
 
 class KeepAwake:
@@ -477,6 +477,11 @@ class AutoTuner:
         try:
             with open(LOG_FILE, "a", encoding="utf-8") as f:
                 f.write(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {msg}\n")
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
         except OSError:
             pass
         if self._log_cb:
@@ -590,10 +595,11 @@ class AutoTuner:
             log_cb=self.log, smt_stride=self.smt_stride,
         )
 
-    def run_ycruncher(self, core_id, seconds):
+    def run_ycruncher(self, core_id, seconds, tests=None):
+        kw = {"tests": tuple(tests)} if tests else {}
         return stress_pack.run_ycruncher_core(
             WORK_DIR, core_id, seconds, stop_event=self.stop_event,
-            log_cb=self.log, smt_stride=self.smt_stride,
+            log_cb=self.log, smt_stride=self.smt_stride, **kw,
         )
 
     # ------------------------------------------------------------------ Public Workflows

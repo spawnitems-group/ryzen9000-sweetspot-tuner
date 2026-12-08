@@ -115,17 +115,28 @@ int main() {
             return kernel_l3_cache(copy.data(), copy.size(), variant_seed(K_L3, 2));
         }, l3_steps, bits, nb);
         EXPECT(r >= 99.9, "l3 detection %.1f%%", r);
+        long long big_steps = static_cast<long long>(BIG_ROUNDS) * BIG_LIMBS * BIG_LIMBS;
+        r = detection_rate("bigmul_int (128-bit)", [&] {
+            return kernel_bigmul_int(ws.big_a.data(), ws.big_b.data(), ws.big_work.data(), ws.big_prod.data(), BIG_ROUNDS, variant_seed(K_BIGMUL, 0));
+        }, big_steps, bits, nb);
+        EXPECT(r >= 99.9, "bigmul_int detection %.1f%%", r);
     }
     if (f.has_avx2()) {
         long long steps = static_cast<long long>(AVX2_REPS) * (VEC_N / 8);
         double r = detection_rate("avx2_fma (10 chains)", [&] { return kernel_avx2_fma(ws.vec_a.data(), ws.vec_b.data(), VEC_N, AVX2_REPS, variant_seed(K_AVX2, 0)); }, steps, bits, nb);
         EXPECT(r >= 99.9, "avx2 detection %.1f%%", r);
+        long long vt3_steps = std::min<long long>((ws.vt3_src.size() / 8) >> 1, 32768LL);
+        r = detection_rate("vt3_stream (AVX2)", [&] { return kernel_vt3_stream_avx2(ws.vt3_src.data(), ws.vt3_dst.data(), ws.vt3_src.size(), variant_seed(K_VT3, 1)); }, vt3_steps, bits, nb);
+        EXPECT(r >= 99.9, "vt3_stream AVX2 detection %.1f%%", r);
     }
     double new_rate = 0, old_rate = 0;
     if (f.has_avx512()) {
         long long steps = static_cast<long long>(AVX512_REPS) * (VEC_N / 16);
         new_rate = detection_rate("avx512_fma (12 chains)", [&] { return kernel_avx512_fma(ws.vec_a.data(), ws.vec_b.data(), VEC_N, AVX512_REPS, variant_seed(K_AVX512, 0)); }, steps, bits, nb);
         EXPECT(new_rate >= 99.9, "avx512 detection %.1f%%", new_rate);
+        long long vt3_steps = std::min<long long>((ws.vt3_src.size() / 8) >> 1, 32768LL);
+        double rv = detection_rate("vt3_stream (AVX-512)", [&] { return kernel_vt3_stream_avx512(ws.vt3_src.data(), ws.vt3_dst.data(), ws.vt3_src.size(), variant_seed(K_VT3, 1)); }, vt3_steps, bits, nb);
+        EXPECT(rv >= 99.9, "vt3_stream AVX-512 detection %.1f%%", rv);
     }
     if (f.has_vnni()) {
         long long steps = static_cast<long long>(AI_ROUNDS) * GEMM_K;

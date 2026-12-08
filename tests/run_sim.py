@@ -54,9 +54,9 @@ class SimCrash(BaseException):
 class SimHW:
     """Implements the hardware interface SmartEngine expects (see autotuner.AutoTuner)."""
 
-    MODE_SENS = {  # how strongly a pattern provokes CO instability (1.0 = reference)
+    MODE_SENS = {  # how strongly a pattern provokes CO instability (calibrated from 9950X field logs)
         "boost_trap": 1.6, "transients": 1.4, "core_hop": 1.3, "prime95": 1.7, "quick": 1.1, "full": 1.0,
-        "sse_fft": 1.2, "ai_gemm": 0.7, "avx512_fma": 0.6, "avx2_fma": 0.7, "ycruncher": 0.9,
+        "sse_fft": 1.2, "ai_gemm": 0.8, "avx512_fma": 0.7, "avx2_fma": 0.7, "ycruncher": 2.0,
         "bench": 0.5, "resonance": 0.8, "l3_cache": 0.4,
     }
 
@@ -175,9 +175,9 @@ class SimHW:
         r = self._run("prime95", [core], seconds)
         return {"ok": False, "reason": f"Prime95 error on core {core}"} if (r and not r.get("ok")) else {"ok": True}
 
-    def run_ycruncher(self, core, seconds):
+    def run_ycruncher(self, core, seconds, tests=None):
         r = self._run("ycruncher", [core], seconds)
-        return {"ok": False, "reason": f"y-cruncher error on core {core}"} if (r and not r.get("ok")) else {"ok": True}
+        return {"ok": False, "elapsed_s": 3.0, "reason": f"y-cruncher error on core {core}"} if (r and not r.get("ok")) else {"ok": True}
 
 
 def random_edges(rng):
@@ -284,7 +284,7 @@ def main():
                 hang_counts.append(res.get("_hangs", 0))
                 if res.get("ok") and res.get("stable"):
                     unsafe_h += sum(1 for v, e in zip(res["co"], res["_edges"]) if v < e)
-            label = "v1.1.0 (old)" if legacy else "v1.1.1 (new)"
+            label = "v1.1.0 (old)" if legacy else "v1.1.3 (new)"
             print(f"  {label}: avg {statistics.mean(hang_counts):.2f} hard locks/run, max {max(hang_counts)}, "
                   f"runs with >=1 lock {sum(1 for h in hang_counts if h)}/{len(hang_counts)}, unsafe cores {unsafe_h}")
             if not legacy:
@@ -298,11 +298,11 @@ def main():
             failures += 1
             print("  FAIL: new search causes more hard locks than the old one")
 
-        # Crash-guard: hard reboot while testing core 1 at -20 must be learned on the next start
+        # Crash-guard: hard reboot while testing core 1 at -15 must be learned on the next start
         tmp = tempfile.mkdtemp(prefix="zen5crash_")
         try:
             try:
-                run_one("balanced", 7, crash_at=(1, -15), work_dir=tmp)
+                run_one("balanced", 7, crash_at=(1, -10), work_dir=tmp)
                 print("crash-guard: simulated crash never triggered (edge too shallow) - skipped")
             except SimCrash as crash:
                 snap = crash.args[0]
@@ -313,7 +313,7 @@ def main():
                 print(f"crash-guard: in-flight marker after crash = {infl}")
                 res = run_one("balanced", 7, work_dir=tmp)
                 ceil = res and smart_engine.load_profile(tmp)["core_ceilings"][1]
-                ok = (ceil is not None and ceil >= -12 and res["co"][1] >= -12)
+                ok = (ceil is not None and ceil >= -5 and res["co"][1] >= -5)
                 print(f"crash-guard: learned ceiling C1 = {ceil}, final C1 = {res['co'][1]} -> {'OK' if ok else 'FAIL'}")
                 if not ok:
                     failures += 1

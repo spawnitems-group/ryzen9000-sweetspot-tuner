@@ -45,7 +45,7 @@ CO_FLOOR_HARD = -50
 CO_CEIL_HARD = 0
 STOCK_LIMITS = CPU_PROFILES[DEFAULT_MODEL]["stock_limits"]
 
-ENGINE_VERSION = "1.1.1"
+ENGINE_VERSION = "1.1.3"
 
 # ------------------------------------------------------------------------------------------------------
 # Presets. Durations are seconds. Design (v1.1.0, see CHANGELOG.md):
@@ -64,7 +64,7 @@ PRESET_CFG = {
         "top_boost_extra": 1,
         "floor_base_reserve": 4,
         "floor_cppc_spread": 3,
-        "probe_s": 20, "bisect_s": 30, "confirm_s": 45, "confirm_floor_s": 30, "stretch_s": 2.5,
+        "probe_s": 14, "bisect_s": 16, "probe_yc_s": 15, "bisect_yc_s": 20, "confirm_s": 45, "confirm_floor_s": 30, "stretch_s": 2.5,
         "edge_ext_mode": "all",
         "edge_c6_s": 20, "edge_ai_s": 20, "edge_p95_s": 40, "edge_yc_s": 40,
         "val_rounds": 2,
@@ -79,7 +79,7 @@ PRESET_CFG = {
         "top_boost_extra": 1,
         "floor_base_reserve": 2,
         "floor_cppc_spread": 3,
-        "probe_s": 15, "bisect_s": 20, "confirm_s": 30, "confirm_floor_s": 20, "stretch_s": 2.0,
+        "probe_s": 10, "bisect_s": 12, "probe_yc_s": 12, "bisect_yc_s": 15, "confirm_s": 30, "confirm_floor_s": 20, "stretch_s": 2.0,
         "edge_ext_mode": "all",
         "edge_c6_s": 15, "edge_ai_s": 15, "edge_p95_s": 30, "edge_yc_s": 30,
         "val_rounds": 1,
@@ -95,7 +95,7 @@ PRESET_CFG = {
         "top_boost_extra": 0,
         "floor_base_reserve": 1,
         "floor_cppc_spread": 2,
-        "probe_s": 15, "bisect_s": 20, "confirm_s": 30, "confirm_floor_s": 20, "stretch_s": 2.0,
+        "probe_s": 10, "bisect_s": 12, "probe_yc_s": 12, "bisect_yc_s": 15, "confirm_s": 30, "confirm_floor_s": 20, "stretch_s": 2.0,
         "edge_ext_mode": "risk",
         "edge_c6_s": 15, "edge_ai_s": 15, "edge_p95_s": 30, "edge_yc_s": 30,
         "val_rounds": 1,
@@ -118,6 +118,7 @@ def estimate_minutes(preset="balanced", model_key=DEFAULT_MODEL, power_mode="aut
     eng.num_cores = int(spec["cores"])
     eng.ccds = [list(c) for c in spec["ccds"]]
     eng.power_mode = power_mode
+    eng.use_ycruncher = True
     return int(round(SmartEngine._estimate_total_seconds(eng) / 60.0))
 
 
@@ -217,6 +218,7 @@ class SmartEngine:
         self.manual_limits = tuple(manual_limits) if manual_limits else None
         self.use_prime95 = bool(use_prime95)
         self.use_ycruncher = bool(use_ycruncher)
+        self._yc_available = bool(use_ycruncher)
         self.weak_first = bool(weak_first)
 
         # BIOS snapshot & dynamic PPT ceiling (stock 230 W default, up to BIOS PPT <= 260 W if user runs manual PBO)
@@ -267,7 +269,10 @@ class SmartEngine:
         n = self.num_cores
         deep_s = p["confirm_s"] + p["edge_c6_s"] + p["edge_ai_s"] + p["edge_p95_s"] + p["edge_yc_s"]
         deep_cores = n if p["edge_ext_mode"] == "all" else (2 * len(self.ccds) if p["edge_ext_mode"] == "anchors" else n // 2 + 2)
-        search_s = n * (2.5 * p["probe_s"] + 2.5 * p["bisect_s"]) + deep_cores * deep_s + (n - deep_cores) * p["confirm_s"]
+        yc_on = bool(getattr(self, "use_ycruncher", True))
+        p_step_s = p["probe_s"] + (p.get("probe_yc_s", 0) if yc_on else 0)
+        b_step_s = p["bisect_s"] + (p.get("bisect_yc_s", 0) if yc_on else 0)
+        search_s = n * (3.8 * p_step_s + 2.0 * b_step_s) + deep_cores * deep_s + (n - deep_cores) * p["confirm_s"]
         val_core_s = p["val_boost_s"] + p["val_trans_s"] + p["val_full_s"] + p["val_ai_s"] + p["val_p95_s"] + p["val_yc_s"]
         val_s = p["val_rounds"] * n * (val_core_s * 1.25 + 6.0)   # ~25 % repeats after failures
         soak_s = p["hard_all_s"] + p["core_hop_s"] + p["cold_soak_s"] + 30.0
@@ -325,13 +330,16 @@ class SmartEngine:
             c = int(infl["core"])
             bad_co = int(infl["co"])
             if 0 <= c < self.num_cores and bad_co < 0:
-                safe_ceil = min(0, bad_co + 3)
+                prior_c = sum(1 for cr in (base.get("crashes") or []) if isinstance(cr, dict) and cr.get("core") == c)
+                backoff = 5 if prior_c == 0 else 8
+                safe_ceil = min(0, bad_co + backoff)
                 prev_ceil = int(base["core_ceilings"][c])
                 base["core_ceilings"][c] = max(prev_ceil, safe_ceil)
                 base.setdefault("crashes", []).append({
                     "ts": datetime.datetime.now().isoformat(),
                     "core": c,
                     "bad_co": bad_co,
+                    "backoff": backoff,
                     "new_ceiling": base["core_ceilings"][c],
                 })
             base["in_flight"] = None
@@ -459,9 +467,30 @@ class SmartEngine:
             "avx512": bool(r.get("avx512")),
         }
 
-    def _test_core_step(self, core_id, co_val, mode="quick", seconds=6.0, check_stretch=False, deep_edge=False):
+    def _run_yc(self, core_id, seconds, tests=None):
+        """Calls hw.run_ycruncher with optional fast test subset, staying compatible with 2-arg SimHW."""
+        if tests is not None:
+            try:
+                return self.hw.run_ycruncher(core_id, seconds, tests=tests)
+            except TypeError:
+                pass
+        return self.hw.run_ycruncher(core_id, seconds)
+
+    @staticmethod
+    def _is_fast_yc_crash(ry):
+        """Detects instant access violations (0xC0000005 / 3221225477) or <8 s failures = deep past wall."""
+        if not isinstance(ry, dict) or ry.get("ok") or ry.get("skipped"):
+            return False
+        reason = str(ry.get("reason") or "")
+        if "3221225477" in reason or "before starting" in reason:
+            return True
+        el = ry.get("elapsed_s")
+        return el is not None and float(el) < 8.0
+
+    def _test_core_step(self, core_id, co_val, mode="quick", seconds=6.0, check_stretch=False,
+                        deep_edge=False, probe_yc=False, probe_yc_s=0.0):
         """Tests one physical core at `co_val` with crash-guard protection, APIC-exact WHEA attribution,
-        optional A-B-A Clock-Stretching Guard, and optional deep C6 + AI-GEMM + Prime95/y-cruncher verification."""
+        optional A-B-A Clock-Stretching Guard, fast y-cruncher probe, and optional deep verification."""
         if self._aborted():
             return {"ok": False, "aborted": True, "kind": "aborted"}
 
@@ -532,13 +561,56 @@ class SmartEngine:
                         )
                         return {"ok": False, "kind": "stretch", "blamed_core": core_id, "reason": f"C{core_id} clock stretching (-{aba_mhz_drop:.1f}%)"}
 
-            # Deep edge verification: C6 Idle-to-5.95 GHz Transients + Native Zen 5 AI-GEMM + optional Prime95/y-cruncher
+            # Fast y-cruncher probe during Step 1/2 search: catches Zen 5 CO walls cleanly in 1-12 s BEFORE
+            # probing can march 20+ points past the edge into Prime95 hard-lock territory (v1.1.3 field fix).
+            if probe_yc and not deep_edge and self.use_ycruncher and self._yc_available and probe_yc_s > 0:
+                t_yp = time.time()
+                ry = self._run_yc(core_id, probe_yc_s, tests=("BKT", "VT3", "SFTv4"))
+                if ry.get("aborted") or self._aborted():
+                    return {"ok": False, "aborted": True, "kind": "aborted"}
+                if ry.get("skipped"):
+                    self._yc_available = False
+                elif not ry.get("ok"):
+                    return {
+                        "ok": False, "kind": "hard", "blamed_core": core_id,
+                        "fast_fail": self._is_fast_yc_crash(ry),
+                        "reason": ry.get("reason", "y-cruncher probe error"),
+                    }
+                whea_yp = self.hw.check_whea_since(t_yp)
+                if whea_yp:
+                    self.whea_events.extend(whea_yp)
+                    return {"ok": False, "kind": "hard", "blamed_core": core_id, "reason": f"C{core_id} @ {co_val}: {whea_yp[0]['summary']}"}
+
+            # Deep edge verification: y-cruncher FIRST (clean exception/exit instead of hard lock),
+            # then C6 Transients + Zen 5 AI-GEMM, then Prime95 LAST (only on CO already verified by y-cruncher!).
             if deep_edge:
+                if self.use_ycruncher:
+                    t_yc = time.time()
+                    ry = self._run_yc(core_id, self.pcfg["edge_yc_s"])
+                    if ry.get("aborted") or self._aborted():
+                        return {"ok": False, "aborted": True, "kind": "aborted"}
+                    if ry.get("skipped"):
+                        self._yc_available = False
+                    elif not ry.get("ok"):
+                        return {
+                            "ok": False, "kind": "hard", "blamed_core": core_id,
+                            "fast_fail": self._is_fast_yc_crash(ry),
+                            "reason": ry.get("reason", "y-cruncher error"),
+                        }
+                    whea_yc = self.hw.check_whea_since(t_yc)
+                    if whea_yc:
+                        self.whea_events.extend(whea_yc)
+                        return {"ok": False, "kind": "hard", "blamed_core": core_id, "reason": f"C{core_id} @ {co_val}: {whea_yc[0]['summary']}"}
+
                 t_d = time.time()
                 r_c6 = self.hw.run_stress(mode="transients", core=core_id, seconds=self.pcfg["edge_c6_s"], smt=False)
+                if r_c6.get("aborted") or self._aborted():
+                    return {"ok": False, "aborted": True, "kind": "aborted"}
                 if not r_c6.get("ok"):
                     return {"ok": False, "kind": "hard", "blamed_core": core_id, "reason": f"C{core_id} @ {co_val} failed C6 transients ({r_c6.get('failed_stage')})"}
                 r_ai = self.hw.run_stress(mode="ai_gemm", core=core_id, seconds=self.pcfg["edge_ai_s"], smt=False)
+                if r_ai.get("aborted") or self._aborted():
+                    return {"ok": False, "aborted": True, "kind": "aborted"}
                 if not r_ai.get("ok"):
                     return {"ok": False, "kind": "hard", "blamed_core": core_id, "reason": f"C{core_id} @ {co_val} failed Zen 5 AI-GEMM ({r_ai.get('failed_stage')})"}
                 whea_d = self.hw.check_whea_since(t_d)
@@ -546,24 +618,17 @@ class SmartEngine:
                     self.whea_events.extend(whea_d)
                     return {"ok": False, "kind": "hard", "blamed_core": core_id, "reason": f"C{core_id} @ {co_val}: {whea_d[0]['summary']}"}
 
-                t_x = time.time()
                 if self.use_prime95:
+                    t_p = time.time()
                     rp = self.hw.run_prime95(core_id, self.pcfg["edge_p95_s"])
-                    if rp.get("aborted"):
+                    if rp.get("aborted") or self._aborted():
                         return {"ok": False, "aborted": True, "kind": "aborted"}
                     if not rp.get("ok") and not rp.get("skipped"):
                         return {"ok": False, "kind": "hard", "blamed_core": core_id, "reason": rp.get("reason", "Prime95 error")}
-                if self.use_ycruncher:
-                    ry = self.hw.run_ycruncher(core_id, self.pcfg["edge_yc_s"])
-                    if ry.get("aborted"):
-                        return {"ok": False, "aborted": True, "kind": "aborted"}
-                    if not ry.get("ok") and not ry.get("skipped"):
-                        return {"ok": False, "kind": "hard", "blamed_core": core_id, "reason": ry.get("reason", "y-cruncher error")}
-                if self.use_prime95 or self.use_ycruncher:
-                    whea_x = self.hw.check_whea_since(t_x)
-                    if whea_x:
-                        self.whea_events.extend(whea_x)
-                        return {"ok": False, "kind": "hard", "blamed_core": core_id, "reason": f"C{core_id} @ {co_val}: {whea_x[0]['summary']}"}
+                    whea_p = self.hw.check_whea_since(t_p)
+                    if whea_p:
+                        self.whea_events.extend(whea_p)
+                        return {"ok": False, "kind": "hard", "blamed_core": core_id, "reason": f"C{core_id} @ {co_val}: {whea_p[0]['summary']}"}
 
             return {"ok": True, "eff_mhz": eff_mhz, "gops": float(r.get("gops") or 0.0)}
         finally:
@@ -650,13 +715,24 @@ class SmartEngine:
                     tier = "Silver"
                 self.core_tier[c] = tier
 
-            # Quick per-core CO 0 reference effective clock for A-B-A Clock-Stretching Guard
+            # Quick per-core CO 0 reference effective clock for A-B-A Clock-Stretching Guard (reused on resume)
+            cached_mhz = self.resume.get("ref_mhz") if self.resumed else None
+            cached_gops = self.resume.get("ref_gops") if self.resumed else None
+            use_cache = (
+                isinstance(cached_mhz, list) and len(cached_mhz) == self.num_cores
+                and isinstance(cached_gops, list) and len(cached_gops) == self.num_cores
+                and all(float(cached_mhz[c] or 0) > 1000.0 for c in ordered)
+            )
             for idx, c in enumerate(ordered):
                 if self._aborted():
                     return
-                r = self.hw.run_stress(mode="bench", core=c, seconds=1.3, smt=False)
-                self.core_ref_mhz[c] = float(r.get("eff_mhz") or 0.0)
-                self.core_ref_gops[c] = float(r.get("gops") or 0.0)
+                if use_cache:
+                    self.core_ref_mhz[c] = float(cached_mhz[c])
+                    self.core_ref_gops[c] = float(cached_gops[c])
+                else:
+                    r = self.hw.run_stress(mode="bench", core=c, seconds=1.3, smt=False)
+                    self.core_ref_mhz[c] = float(r.get("eff_mhz") or 0.0)
+                    self.core_ref_gops[c] = float(r.get("gops") or 0.0)
                 self.hw.core_update({
                     "id": c, "ccd": ccd_i, "co": 0, "tier": self.core_tier[c],
                     "cppc": self.core_cppc[c], "mhz": self.core_ref_mhz[c], "status": "idle",
@@ -665,17 +741,20 @@ class SmartEngine:
 
             summary = ", ".join(f"C{c}({self.core_tier[c][0]}#{self.core_cppc[c]}:{self.core_ref_mhz[c]:.0f}MHz)" for c in ordered)
             self.hw.log(f"[CCD{ccd_i}] Independent CPPC grading: {summary}")
+        if not self._aborted():
+            self.resume["ref_mhz"] = list(self.core_ref_mhz)
+            self.resume["ref_gops"] = list(self.core_ref_gops)
+            self._save_profile(in_flight=None)
 
     # ------------------------------------------------------------------ Phase 3: Independent Per-CCD Anchor & Bisection Search
     DEEP_BACKOFF = 3
 
     @staticmethod
     def _probe_step(cur):
-        # Small steps everywhere: a probe never lands more than 4 steps beyond the last passing value.
-        # Costs no extra time overall (shorter bisection afterwards), but cuts hard-lock risk.
-        if cur > -30:
+        # Small steps everywhere: a probe never lands more than 4-5 steps beyond the last passing value.
+        if cur > -25:
             return 5
-        if cur > -38:
+        if cur > -35:
             return 4
         return 3
 
@@ -707,16 +786,21 @@ class SmartEngine:
         fail_bound = None
         fail_kind = "hard"
 
-        # Step 1: Probe at start_guess, then step deeper if it passes (-5 / -4 / -3, so a probe never overshoots
-        # the real wall by much - every step beyond the wall raises the risk of a hard lock that no bit-check
-        # can catch), or shallower (+6) if it fails.
+        # Step 1: Probe safely from start_guess downward (-5 / -4 / -3) with fast y-cruncher probe on every
+        # step (when available) so real Zen 5 CO walls are caught cleanly BEFORE overshooting into hard-lock range.
         cur = guess
         while not self._aborted():
-            r = self._test_core_step(core_id, cur, mode="quick", seconds=self.pcfg["probe_s"], check_stretch=True, deep_edge=False)
+            yc_s = self.pcfg.get("probe_yc_s", 0) if (self.use_ycruncher and self._yc_available) else 0
+            st_s = self.pcfg["probe_s"] + (0 if yc_s > 0 else self.pcfg.get("probe_yc_s", 0))
+            r = self._test_core_step(
+                core_id, cur, mode="quick", seconds=st_s, check_stretch=True,
+                deep_edge=False, probe_yc=bool(yc_s > 0), probe_yc_s=yc_s,
+            )
             if r.get("aborted"):
                 return 0, "aborted"
             if r.get("ok"):
                 best_pass = cur
+                self.hw.log(f"   [PROBE] C{core_id} @ {cur} -> PASS ({r.get('eff_mhz', 0):.0f} MHz)")
                 if cur <= floor:
                     break
                 if fail_bound is not None:
@@ -739,14 +823,21 @@ class SmartEngine:
             hi = best_pass    # less negative (passing)
             while hi - lo > 1 and not self._aborted():
                 mid = (lo + hi) // 2
-                r = self._test_core_step(core_id, mid, mode="quick", seconds=self.pcfg["bisect_s"], check_stretch=True, deep_edge=False)
+                yc_s = self.pcfg.get("bisect_yc_s", 0) if (self.use_ycruncher and self._yc_available) else 0
+                st_s = self.pcfg["bisect_s"] + (0 if yc_s > 0 else self.pcfg.get("bisect_yc_s", 0))
+                r = self._test_core_step(
+                    core_id, mid, mode="quick", seconds=st_s, check_stretch=True,
+                    deep_edge=False, probe_yc=bool(yc_s > 0), probe_yc_s=yc_s,
+                )
                 if r.get("aborted"):
                     return 0, "aborted"
                 if r.get("ok"):
                     hi = mid
+                    self.hw.log(f"   [BISECT] C{core_id} @ {mid} -> PASS")
                 else:
                     lo = mid
                     fail_kind = r.get("kind", "hard")
+                    self.hw.log(f"   [BISECT] C{core_id} @ {mid} -> FAIL ({r.get('reason')})")
             best_pass = hi
 
         # Step 2b: a single short pass at the deepest value is weak evidence -> confirm it with a second,
@@ -777,9 +868,11 @@ class SmartEngine:
                     return 0, "aborted"
                 if r.get("ok"):
                     break
-                self.hw.log(f"   [EDGE-BACKOFF] C{core_id} @ {best_pass} failed deep verify ({r.get('reason')}) -> stepping to {best_pass + self.DEEP_BACKOFF}")
+                step_back = 5 if r.get("fast_fail") else self.DEEP_BACKOFF
+                next_co = min(0, best_pass + step_back)
+                self.hw.log(f"   [EDGE-BACKOFF] C{core_id} @ {best_pass} failed deep verify ({r.get('reason')}) -> stepping to {next_co}")
                 fail_kind = r.get("kind", "hard")
-                best_pass = min(0, best_pass + self.DEEP_BACKOFF)  # the value just above a deep failure is a likely hard-lock zone
+                best_pass = next_co  # the value just above a deep failure is a likely hard-lock zone
 
         return best_pass, fail_kind
 
@@ -796,13 +889,16 @@ class SmartEngine:
         floor = self._core_floor(core_id)
         extra = p["top_boost_extra"] if self._is_top_boost_core(core_id) else 0
 
-        if edge <= floor:
-            # Core passed all the way to the floor: its real wall is unknown (below the floor) -> keep a
+        if edge <= self.co_floor:
+            # Core passed all the way to the hard CO floor (-50): its real wall is unknown -> keep a
             # CPPC-weighted margin above the floor so highest-boost cores get slightly more voltage.
             hi_r, lo_r = max(ccd_ranks), min(ccd_ranks)
             norm = (self.core_cppc[core_id] - lo_r) / max(1, hi_r - lo_r)
             res = p["floor_base_reserve"] + int(round(norm * p["floor_cppc_spread"]))
-            return min(0, floor + res)
+            return min(0, self.co_floor + res)
+        if edge <= floor:
+            # Core stopped at a Crash Guard ceiling learned from a prior hard lock -> keep +1 extra margin.
+            return min(0, edge + p["reserve"] + extra + 1)
         if kind == "stretch":
             return min(0, edge + max(1, p["reserve"]))
         return min(0, edge + p["reserve"] + extra)
@@ -821,9 +917,9 @@ class SmartEngine:
             bronze_anchor = ordered[-1]
             ccd_ranks = [self.core_cppc[c] for c in clist]
 
-            # 1) Anchor 1: CCD Top-CPPC Gold core (gentle -15 start — ideal for Zen 5 high-boost cores!)
+            # 1) Anchor 1: CCD Top-CPPC Gold core (gentle -10 start — safe even with +200 MHz PBO / tight silicon!)
             self.hw.log(f"[CCD{ccd_i} Anchor 1] Probing top-boost Gold core C{gold_anchor} (CPPC #{self.core_cppc[gold_anchor]}) ...")
-            g_edge, g_kind, g_safe = self._search_core(gold_anchor, -15, True, ccd_ranks)
+            g_edge, g_kind, g_safe = self._search_core(gold_anchor, -10, True, ccd_ranks)
             if g_kind == "aborted":
                 return
             self.core_edge[gold_anchor] = g_edge
@@ -834,10 +930,11 @@ class SmartEngine:
             done_cores += 1
             self._emit_progress(0.14 + 0.36 * (done_cores / self.num_cores), "searching")
 
-            # 2) Anchor 2: CCD Lowest-CPPC Bronze core (starts at gold_edge -> automatically handles inverted OR standard slope!)
+            # 2) Anchor 2: CCD Lowest-CPPC Bronze core (safe conservative start <= -15 so it never jumps into a lock zone)
             if bronze_anchor != gold_anchor:
                 self.hw.log(f"[CCD{ccd_i} Anchor 2] Probing lowest-CPPC Bronze core C{bronze_anchor} (CPPC #{self.core_cppc[bronze_anchor]}) ...")
-                b_edge, b_kind, b_safe = self._search_core(bronze_anchor, g_edge, True, ccd_ranks)
+                b_start = max(-15, min(-10, g_edge + 6))
+                b_edge, b_kind, b_safe = self._search_core(bronze_anchor, b_start, True, ccd_ranks)
                 if b_kind == "aborted":
                     return
                 self.core_edge[bronze_anchor] = b_edge
@@ -875,7 +972,10 @@ class SmartEngine:
                     self.pcfg["edge_ext_mode"] == "all"
                     or (self.pcfg["edge_ext_mode"] == "risk" and (self.core_tier[c] in ("Gold", "Bronze") or pred > -20))
                 )
-                edge, kind, safe = self._search_core(c, pred, do_deep, ccd_ranks)
+                # Always approach each individual core from the safe side (never start deeper than -15 or below pred+8),
+                # because Zen 5 per-core walls vary independently of CPPC (e.g. C4=-50 next to C5=-26 on 9950X).
+                safe_start = max(-15, min(-10, pred + 8))
+                edge, kind, safe = self._search_core(c, safe_start, do_deep, ccd_ranks)
                 if kind == "aborted":
                     return
                 self.core_edge[c] = edge
@@ -1028,10 +1128,10 @@ class SmartEngine:
         seq = [
             ("boost_trap", p["val_boost_s"]),   # light 1T load at highest boost clock = most common CO failure
             ("transients", p["val_trans_s"]),   # deep C-state exits + wake spikes
-            ("full", p["val_full_s"]),          # all 7 internal patterns incl. L3
+            ("full", p["val_full_s"]),          # all 9 internal patterns incl. VT3 stream, bigmul & L3
             ("ai_gemm", p["val_ai_s"]),         # 12-accumulator AVX-512 GEMM + VNNI (max current)
+            ("ycruncher", p["val_yc_s"]),       # external: y-cruncher Zen 5 native AVX-512 (runs BEFORE Prime95!)
             ("prime95", p["val_p95_s"]),        # external: Prime95 SSE small FFT (CoreCycler default)
-            ("ycruncher", p["val_yc_s"]),       # external: y-cruncher Zen 5 native AVX-512 tests
         ]
         return [(m, float(t)) for m, t in seq if t and t > 0]
 

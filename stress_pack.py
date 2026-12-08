@@ -20,7 +20,7 @@ import urllib.request
 import zipfile
 
 CREATE_NO_WINDOW = 0x08000000
-UA_HDR = {"User-Agent": "Ryzen9000-SweetSpot-Tuner/1.1"}
+UA_HDR = {"User-Agent": "Ryzen9000-SweetSpot-Tuner/1.1.3"}
 
 PAWNIO_URL = "https://pawnio.eu/"
 PAWNIO_API_URL = "https://api.github.com/repos/namazso/PawnIO.Setup/releases/latest"
@@ -890,7 +890,8 @@ def run_ycruncher_core(work_dir, core_id, seconds, stop_event=None, tests=("BKT"
         if marker < 0:
             if proc.returncode not in (0, None):
                 # crashed before the test started (e.g. access violation) -> real failure
-                return {"ok": False, "reason": f"y-cruncher exited {proc.returncode} before starting on core {core_id}"}
+                return {"ok": False, "returncode": proc.returncode, "elapsed_s": round(elapsed, 1),
+                        "reason": f"y-cruncher exited {proc.returncode} before starting on core {core_id}"}
             return {"ok": True, "skipped": True, "tool_error": True,
                     "reason": "y-cruncher did not start the stress test (skipped, not a CPU error)"}
         body = clean[marker:]
@@ -905,12 +906,15 @@ def run_ycruncher_core(work_dir, core_id, seconds, stop_event=None, tests=("BKT"
                 if st == "passed":
                     passed += 1
                 elif st == "failed":
-                    return {"ok": False, "reason": f"y-cruncher failed {m.group(1)} on core {core_id}: {m.group(2).strip()[:90]}"}
+                    return {"ok": False, "returncode": proc.returncode, "elapsed_s": round(elapsed, 1),
+                            "reason": f"y-cruncher failed {m.group(1)} on core {core_id}: {m.group(2).strip()[:90]}"}
                 # "progress": a \r-separated in-place progress fragment - neither pass nor fail
             elif YC_ERR_RE.search(s) and "stop on error" not in s.lower() and "0 errors" not in s.lower():
-                return {"ok": False, "reason": f"y-cruncher error on core {core_id}: {s[:100]}"}
+                return {"ok": False, "returncode": proc.returncode, "elapsed_s": round(elapsed, 1),
+                        "reason": f"y-cruncher error on core {core_id}: {s[:100]}"}
         if proc.returncode not in (0, None):
-            return {"ok": False, "reason": f"y-cruncher exited {proc.returncode} on core {core_id}"}
+            return {"ok": False, "returncode": proc.returncode, "elapsed_s": round(elapsed, 1),
+                    "reason": f"y-cruncher exited {proc.returncode} on core {core_id}"}
         if passed == 0:
             return {"ok": True, "skipped": True, "tool_error": True,
                     "reason": f"y-cruncher reported no finished test on core {core_id} (skipped)"}
