@@ -54,7 +54,7 @@ constexpr uint32_t CMD_SET_TDC_LIMIT   = 0x57;  // mA (verified on 9950X)
 constexpr uint32_t CMD_SET_EDC_LIMIT   = 0x58;  // mA (verified on 9950X)
 
 // Hard safety clamps (never positive overvolt, never extreme VRM limits)
-constexpr const char* BRIDGE_VERSION = "1.1.1";
+constexpr const char* BRIDGE_VERSION = "1.2.0";
 constexpr int CO_MIN    = -50;
 constexpr int CO_MAX    = 0;
 constexpr int PPT_MIN_W = 45,  PPT_MAX_W = 260;
@@ -69,6 +69,8 @@ constexpr int STOCK_9950X_PPT = 230, STOCK_9950X_TDC = 160, STOCK_9950X_EDC = 22
 constexpr uint32_t KNOWN_PM_VERSIONS[] = {
     0x00620205,  // Granite Ridge, Gigabyte X670E AORUS PRO X BIOS F41b, SMU 0x00625400 (verified 2026-12-06)
 };
+#include "zen5_pm_compat.h"
+
 inline bool pm_layout_known(uint32_t ver) {
     for (uint32_t v : KNOWN_PM_VERSIONS) if (v == ver) return true;
     return false;
@@ -643,6 +645,7 @@ struct CoreTele {
 struct Telemetry {
     bool pm_ok = false;
     bool layout_known = false;
+    bool layout_compatible = false;   // unknown version, but the verified offsets pass every plausibility check
     uint32_t pm_ver = 0;
     double ppt_limit_w = 0.0, pkg_power_w = 0.0;   // 0 = unknown (never a guessed default)
     double tdc_limit_a = 0.0, tdc_a = 0.0;
@@ -665,13 +668,18 @@ void parse_granite_pm(uint32_t ver, const std::vector<float>& f, const CpuInfo& 
         t.cores[i].ccd = cpu.cores[i].ccd;
     }
     t.layout_known = pm_layout_known(ver);
-    if (!t.layout_known || f.size() < 430) {
-        // Unknown layout: do not interpret any offset. Only the independent clock sensor is allowed.
+    if (f.size() < 430 || (!t.layout_known && !pm_layout_compatible(f))) {
+        // Unknown layout that fails the plausibility checks: do not interpret any offset.
+        // Only the independent clock sensor is allowed.
         if (with_clock && !cpu.cores.empty() && !cpu.cores[0].logicals.empty())
             t.max_mhz = measure_live_mhz(cpu.cores[0].logicals[0]);
         t.pm_ok = false;
         return;
     }
+    // v1.2.0: a newer BIOS/AGESA often only bumps the PM-table version and keeps the Granite Ridge offsets.
+    // Such a table is read for TELEMETRY ONLY (temperatures, power, clocks for the thermal guard and the UI);
+    // limit writes still require a verified version (see set_limits).
+    t.layout_compatible = !t.layout_known;
 
     if (sane_f(f[2], 30.0f, 400.0f))    t.ppt_limit_w = f[2];
     if (sane_f(f[3], 0.0f, 400.0f))     t.pkg_power_w = f[3];
@@ -862,7 +870,7 @@ void print_info_json(const CpuInfo& cpu, bool admin, Zen5PawnSmu& smu) {
         "\"is_granite_ridge\":%s,\"is_supported\":%s,\"has_avx512\":%s,\"admin\":%s,"
         "\"cppc_ok\":%s,\"pawnio_ready\":%s,\"pawnio_dll\":\"%s\",\"ryzensmu_mod\":\"%s\","
         "\"code_name\":%d,\"smu_version\":\"0x%08X\",\"pm_ok\":%s,\"pm_version\":\"0x%06X\","
-        "\"pm_layout_known\":%s,\"bridge_version\":\"%s\","
+        "\"pm_layout_known\":%s,\"pm_layout_compatible\":%s,\"bridge_version\":\"%s\","
         "\"ppt_limit_w\":%.0f,\"tdc_limit_a\":%.0f,\"edc_limit_a\":%.0f,"
         "\"fmax_mhz\":%.0f,\"fclk_mhz\":%.0f,\"vsoc_v\":%.4f,"
         "\"co_readback_ok\":%s,\"bios_co\":",
@@ -878,7 +886,7 @@ void print_info_json(const CpuInfo& cpu, bool admin, Zen5PawnSmu& smu) {
         json_escape(smu.dll_path).c_str(), json_escape(smu.mod_path).c_str(),
         smu_ok ? smu.get_code_name() : -1,
         smu_ver, pm_ok ? "true" : "false", pm_ver,
-        pm_layout_known(pm_ver) ? "true" : "false", BRIDGE_VERSION,
+        pm_layout_known(pm_ver) ? "true" : "false", tele.layout_compatible ? "true" : "false", BRIDGE_VERSION,
         tele.ppt_limit_w, tele.tdc_limit_a, tele.edc_limit_a,
         tele.fmax_mhz, tele.fclk_mhz, tele.vsoc_v,
         co_ok ? "true" : "false"
@@ -928,12 +936,12 @@ void print_status_json(const CpuInfo& cpu, Zen5PawnSmu& smu, bool with_co, bool 
         }
     }
     std::printf(
-        "{\"ok\":true,\"pm_ok\":%s,\"pm_version\":\"0x%06X\",\"pm_layout_known\":%s,"
+        "{\"ok\":true,\"pm_ok\":%s,\"pm_version\":\"0x%06X\",\"pm_layout_known\":%s,\"pm_layout_compatible\":%s,"
         "\"tdie_c\":%.1f,\"peak_temp_c\":%.1f,\"pkg_power_w\":%.1f,\"ppt_limit_w\":%.0f,"
         "\"tdc_a\":%.1f,\"tdc_limit_a\":%.0f,\"edc_a\":%.1f,\"edc_limit_a\":%.0f,"
         "\"vcore_v\":%.4f,\"vsoc_v\":%.4f,\"fclk_mhz\":%.0f,\"fmax_mhz\":%.0f,"
         "\"max_mhz\":%.0f,\"avg_mhz\":%.0f,\"cores\":[",
-        t.pm_ok ? "true" : "false", t.pm_ver, t.layout_known ? "true" : "false",
+        t.pm_ok ? "true" : "false", t.pm_ver, t.layout_known ? "true" : "false", t.layout_compatible ? "true" : "false",
         t.tdie_c, t.peak_temp_c, t.pkg_power_w, t.ppt_limit_w,
         t.tdc_a, t.tdc_limit_a, t.edc_a, t.edc_limit_a,
         t.vcore_v, t.vsoc_v, t.fclk_mhz, t.fmax_mhz, t.max_mhz, t.avg_mhz

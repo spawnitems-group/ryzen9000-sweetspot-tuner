@@ -45,4 +45,12 @@ if errorlevel 1 (
     exit /b 1
 )
 del /q tests\kernel_check.exe 2>nul
+g++ -O2 -std=c++17 tests\pm_compat_check.cpp -o tests\pm_compat_check.exe
+if errorlevel 1 exit /b 1
+tests\pm_compat_check.exe
+if errorlevel 1 (
+    echo PM-TABLE COMPATIBILITY CHECK FAILED - do not ship this build.
+    exit /b 1
+)
+del /q tests\pm_compat_check.exe 2>nul
 echo Built zen5_smu_bridge.exe and zen5_stress.exe successfully.

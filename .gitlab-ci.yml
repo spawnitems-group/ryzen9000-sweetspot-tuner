@@ -1,6 +1,15 @@
-# GitLab CI for the Ryzen 9000 Sweet-Spot Tuner (alpha): offline engine simulation + unit tests on EVERY push.
-# The Windows exes are still built locally with Build_Windows.bat.
-stages: [test]
+# GitLab CI for the Ryzen 9000 Sweet-Spot Tuner.
+# - unit_tests: syntax check + engine, translation and stress-pack unit tests on EVERY push (Linux, cheap).
+# - windows-build: reproducible Windows build on GitLab's shared Windows runner. Runs ONLY when started by hand
+#   (Build > Pipelines > "Run pipeline"), so it costs no Windows CI minutes by accident. Output: the same tester
+#   ZIP + SHA256SUMS as Build_Windows.bat on the developer PC.
+# - Code signing (SignPath Foundation) is prepared below and switched on once the project is approved
+#   (see CODE_SIGNING_POLICY.md).
+
+stages:
+  - test
+  - build
+  - sign
 
 unit_tests:
   stage: test
@@ -8,5 +17,39 @@ unit_tests:
   script:
     - python -m py_compile *.py
     - python tests/test_engine.py
+    - python tests/test_i18n.py
     - python tests/test_stress_pack.py
-    - python tests/run_sim.py --seeds 3
+
+windows-build:
+  stage: build
+  tags: [saas-windows-medium-amd64]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+  timeout: 90m
+  before_script:
+    - choco install python312 mingw -y --no-progress
+    - Import-Module "$env:ChocolateyInstall\helpers\chocolateyProfile.psm1"; refreshenv
+    - python --version
+    - g++ --version
+  script:
+    - cmd /c "Build_Windows.bat nopause"
+    - if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  artifacts:
+    name: "ryzen9000-sweetspot-tuner-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - release/*.zip
+      - release/SHA256SUMS_*.txt
+    expire_in: 30 days
+
+# --- Code signing (enable after the SignPath Foundation approval) --------------------------------------------
+# 1. CI/CD variables (masked): SIGNPATH_API_TOKEN, SIGNPATH_GITLAB_ACCESS_TOKEN (read_api)
+# 2. Replace <org-id> and remove the leading "# " of the block below.
+# include:
+#   - component: gitlab.com/signpath/components/submit-signing-request@1.0.0
+#     inputs:
+#       organization_id: <org-id>
+#       project_slug: ryzen9000-sweetspot-tuner
+#       signing_policy_slug: release-signing
+#       gitlab_artifact_job_name: windows-build
+#       gitlab_artifact_path: release
+#       output_artifact_path: release-signed

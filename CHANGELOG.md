@@ -1,5 +1,18 @@
 # Changelog – Ryzen 9000 Sweet-Spot Tuner
 
+## v1.1.5-alpha (2026-12-09) – „BIOS-sicher“ als Standard, BIOS-Update-Schutz, alle Sprachen
+
+Stufe 2, Teil 3 des Release-Plans (Bewertung 45/100 → Ziel „100“; Patriks Wahl: „BIOS-sicher“ als Standard, Kantensuche auf Wunsch). App `1.1.5-alpha`, SmartEngine `1.1.4` unverändert, Bridge `1.2.0`.
+
+* **„BIOS-sicher“ ist vorausgewählt.** Sicherste/Standard/Maximum (Kantensuche) fragen einmal pro App-Start nach („Kantensuche aktivieren?“ mit ehrlichem Freeze-Hinweis, Dialog im Tuner-Stil). Beim Auto-Fortsetzen wird nicht gefragt. Steht die BIOS-CO überall auf 0, weist ein Dialog vor dem Start darauf hin, dass „BIOS-sicher“ dann nichts bringt.
+* **BIOS-Update-Schutz:** Ergebnis und `sweetspot_values.json` merken sich SMU- und PM-Tabellen-Version. Die Login-Aufgabe (`apply_sweetspot.ps1`) prüft vor dem Anwenden per `--info`: neue SMU/PM-Version oder geänderte BIOS-CO → **nichts anwenden**, Alltagswerte pausieren. Die App erklärt beim Start den Grund (auch bei der bisherigen Pause nach 3 Feld-Korrekturen) und bietet „BIOS-sicher wählen“ an. PowerShell-Teil noch nicht unter Windows getestet.
+* **Bridge 1.2.0 – neue BIOS-Versionen:** Eine noch nicht verifizierte PM-Tabelle wird im Kompatibilitätsmodus gelesen (nur Telemetrie: Temperatur, Leistung, Takt), wenn alle Werte an den bekannten Offsets plausibel und widerspruchsfrei sind (`zen5_pm_compat.h`). Power-Limits werden weiterhin nur auf verifizierten Layouts geschrieben. Test `tests/pm_compat_check.cpp` (verschobene Layouts und 100 000 Zufallstabellen werden abgelehnt) läuft in `Build_Engines.bat`. **Bridge muss neu gebaut werden** (g++).
+* **`--test-resume`** (bereits im veröffentlichten v1.1.4-Build enthalten, hier dokumentiert): Trockentest von Login-Aufgabe und Countdown auf jedem PC (auch ohne Ryzen 9000), es wird nichts getunt. „Zurück zu Werkseinstellungen“ entfernt jetzt auch die Fortsetzen-Aufgabe.
+* **Übersetzungen vollständig:** alle 9 Sprachen 228/228 UI-Texte (vorher ES/FR/PT/UK/ZH/JA/HI/AR je 106/208). Neuer Build-Gate-Test `tests/test_i18n.py` (Abdeckung + identische Platzhalter).
+* **Vertrauen & Verbreitung vorbereitet:** `CODE_SIGNING_POLICY.md` und `PRIVACY.md` (keine Telemetrie), `.gitlab-ci.yml` (Windows-Build auf GitLab, nur manuell; SignPath-Block auskommentiert), `Publish_GitLab.bat` lädt die neuen Dateien hoch und pusht optional auf einen GitHub-Spiegel (`GITHUB_MIRROR`, nie Force-Push). Schritte: `docs/release/SIGNATUR_UND_SPIEGEL.md`.
+* README und TESTER_GUIDE neu (Standardmodus, Auto-Fortsetzen-Check als Schritt 0, BIOS-Update-Schutz, Vergleich mit CoreCycler).
+* Tests: `tests/test_engine.py` 59 Prüfungen (neu: Firmware-Merkmal, Schutzreihenfolge im Applier, Pausen-Status, Standard-Preset), Smoke-Tests unter Xvfb für Opt-in-Dialog, BIOS-Update-Dialog und `--test-resume` (Vorbereiten + Bestehen). Simulation unverändert grün (Feldmodell 10,25 Hard-Locks/Lauf bei 8 Seeds, 0 unsichere Kerne). Bridge + Test cross-kompiliert ohne Warnung.
+
 ## v1.1.4-alpha (2026-12-09) – Feld-Forensik v1.1.3 (Logs 28–35, 9950X): Crash Guard, Resume, feinere Probe
 
 **Befund aus dem v1.1.3-Lauf von PDX-Enigma (9950X, PBO +200 MHz / 5950 MHz, 2026-12-08 17:56–19:19):**

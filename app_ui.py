@@ -23,7 +23,7 @@ from i18n import _
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "Ryzen 9000 Sweet-Spot Tuner"
-APP_VERSION = "v1.1.4-alpha"
+APP_VERSION = "v1.1.5-alpha"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/ryzen9000-sweetspot-tuner"
@@ -152,9 +152,9 @@ def _goals():
 
 def _presets():
     return [
-        ("safe", _("BIOS-safe"), _("No edge search: validates your own BIOS Curve Optimizer values core by core and only relaxes a core if it fails. Power limits stay as they are – no risk beyond your daily BIOS settings.")),
+        ("safe", _("BIOS-safe"), _("Recommended – no edge search: validates your own BIOS Curve Optimizer values core by core and only relaxes a core if it fails. Power limits stay as they are – no risk beyond your daily BIOS settings.")),
         ("rock_solid", _("Safest"), _("Edge +3 per core (+1 on top-boost cores), every core validated twice with the full sequence incl. Prime95 & y-cruncher. Ideal overnight.")),
-        ("balanced", _("Standard"), _("Recommended – edge +2 per core (+1 on top-boost cores), every core validated once with the full sequence, then all-core soak.")),
+        ("balanced", _("Standard"), _("Edge search – edge +2 per core (+1 on top-boost cores), every core validated once with the full sequence, then all-core soak.")),
         ("aggressive", _("Maximum"), _("Edge +1 per core with the same full validation – for enthusiasts & benchmarks. Standard is recommended for 24/7 use.")),
     ]
 
@@ -195,8 +195,9 @@ def _tips():
         "goal_gamer": _("Max Gaming: keeps the 230 W AMD stock ceiling (or up to 260 W if already set in BIOS) and checks EDC headroom with an 8-thread CCD0 gaming load."),
         "goal_balanced": _("Balanced (recommended): measures several PPT/TDC/EDC steps and picks the best speed² per watt within 2.5 % of peak speed."),
         "goal_eco": _("Quiet & cool: picks the measured efficiency knee – much lower power and temperature, at most 5.5 % slower."),
+        "preset_safe": _("BIOS-safe (default): no edge search. Validates your own BIOS CO per core with the full sequence and only relaxes a core that fails. Power limits unchanged. About 1-1.5 hours, no extra freeze risk."),
         "preset_rock_solid": _("Safest: measured edge +3 (+1 on the 2 highest-boost cores per CCD), 2 full validation rounds per core. About 5 hours (ideal overnight)."),
-        "preset_balanced": _("Standard (recommended): measured edge +2 (+1 on top-boost cores), 1 full validation round per core + all-core soak. About 2 hours."),
+        "preset_balanced": _("Standard (edge search, opt-in): measured edge +2 (+1 on top-boost cores), 1 full validation round per core + all-core soak. About 2 hours plus reboots after freezes."),
         "preset_aggressive": _("Maximum: same measurement depth as Standard but only +1 above each measured edge. About 2 hours. For enthusiasts – Standard is recommended for 24/7."),
         "start": _("Starts automatic Ryzen 9000 Dual-CCD tuning: backs up your BIOS CO, profiles CCD0 & CCD1 independently, optimizes PPT/EDC and hardens all 16 cores."),
         "undo": _("Resets all 16 cores to CO 0, restores stock 230/160/225 limits and removes the Windows startup task (or restore your BIOS snapshot in More options)."),
@@ -553,7 +554,8 @@ class Ryzen9000SweetSpotApp:
         self.is_running = False
         self.tuner = None
         self.goal = "balanced"
-        self.preset = "balanced"
+        self.preset = "safe"            # v1.1.4: BIOS-safe is the default, the edge search is opt-in
+        self._edge_optin = False
         self.power_mode = "auto"
         self.co_floor_val = "-50"
         self.thermal_cap_val = "90"
@@ -1457,9 +1459,12 @@ class Ryzen9000SweetSpotApp:
                 self.goal_hint.config(text=hint)
         self._update_start_hint()
 
-    def select_preset(self, key):
+    def select_preset(self, key, confirm=True):
         if self.is_running:
             return
+        if confirm and key != "safe" and not self._edge_optin:
+            if not self._edge_search_optin():
+                return
         self.preset = key
         for k, _name, hint in _presets():
             b = self.preset_btns[k]
@@ -1686,6 +1691,15 @@ class Ryzen9000SweetSpotApp:
         if not info.get("pawnio_ready"):
             self.open_pack_popup()
             return
+        if not auto and self.preset == "safe" and info.get("bios_co") and all(int(v) >= 0 for v in info["bios_co"]):
+            if not self._styled_confirm(
+                    _("BIOS Curve Optimizer is 0"),
+                    _("BIOS-safe validates your own BIOS Curve Optimizer values. On this PC they are 0 on every core, "
+                      "so this run can only confirm stock stability - it will not gain any performance."),
+                    _("To find better values, choose Safest, Standard or Maximum (edge search). Or set a Curve "
+                      "Optimizer in the BIOS first and run BIOS-safe afterwards."),
+                    ok_text=_("Start anyway"), cancel_text=_("Back")):
+                return
         if not auto and not self.preflight_dialog():
             return
         if not auto and not messagebox.askokcancel(
@@ -1911,6 +1925,8 @@ class Ryzen9000SweetSpotApp:
         if req and not self.is_running:
             self._auto_resume_prompt(req)
             return
+        if self._show_autostart_paused():
+            return
         pr = smart_engine.load_profile(autotuner.WORK_DIR).get("in_flight")
         if not pr:
             return
@@ -1924,6 +1940,99 @@ class Ryzen9000SweetSpotApp:
                     "Guard keeps Core {c} at least 5 steps away from the value that crashed.").format(
                 c=pr.get("core"), co=pr.get("co"))
         messagebox.showinfo(_("Last run interrupted"), msg, parent=self.root)
+
+    def _show_autostart_paused(self):
+        """v1.1.4: tells the user when the logon task did NOT apply the tuned values (BIOS/AGESA update or
+        repeated field crashes) and offers the re-validation. Returns True when a dialog was shown."""
+        st = autotuner.autostart_state()
+        if not st or not st.get("disabled") or self.is_running:
+            return False
+        if st.get("reason") == "firmware_changed":
+            title = _("BIOS update detected")
+            body = _("Your tuned values were measured on a different BIOS / AGESA. To keep the PC stable they were "
+                     "not applied at logon - the CPU runs with your BIOS values.")
+            note = _("Changed: {d}. Run BIOS-safe or a new tuning once - afterwards the values are applied "
+                     "automatically again.").format(d=st.get("detail") or "-")
+        else:
+            title = _("Daily values paused")
+            body = _("After repeated crashes or WHEA errors the tuned values are no longer applied at logon - the CPU "
+                     "runs with your BIOS values.")
+            note = _("Run BIOS-safe or a new tuning once to validate them again.")
+        if self._styled_confirm(title, body, note, ok_text=_("Choose BIOS-safe"), cancel_text=_("Later")):
+            self.select_preset("safe")
+        return True
+
+    def _styled_confirm(self, title, body, note="", ok_text=None, cancel_text=None, led=LED_WARN):
+        """Modal yes/no dialog in the app's own look (logo header, version pill, LED note box, round buttons)."""
+        w = tk.Toplevel(self.root)
+        w.withdraw()
+        w.title(title)
+        w.configure(bg=LINE_STRONG)
+        w.transient(self.root)
+        w.resizable(False, False)
+        inner = tk.Frame(w, bg=SURFACE)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        top = tk.Frame(inner, bg=SURFACE)
+        top.pack(fill="x", padx=22, pady=(16, 10))
+        SpawnItemsLogo(top, size=22, bg=SURFACE).pack(side="left")
+        tk.Label(top, text="SpawnItems", font=("Bahnschrift SemiBold Condensed", 14, "bold"),
+                 fg=TEXT, bg=SURFACE).pack(side="left", padx=(7, 0))
+        tk.Label(top, text="  " + APP_VERSION + "  ", font=("Segoe UI Semibold", 8),
+                 fg=ACCENT_INK, bg=ACCENT_SOFT, pady=3).pack(side="right")
+        tk.Frame(inner, bg=LINE, height=1).pack(fill="x", padx=22)
+        tk.Label(inner, text=title, font=("Bahnschrift SemiBold Condensed", 21, "bold"),
+                 fg=TEXT, bg=SURFACE, anchor="w").pack(fill="x", padx=22, pady=(14, 0))
+        tk.Label(inner, text=body, font=F_BODY, fg=MUTED, bg=SURFACE, anchor="w", justify="left",
+                 wraplength=440).pack(fill="x", padx=22, pady=(4, 0))
+        if note:
+            row_l = tk.Frame(inner, bg=SUNKEN, highlightbackground=LINE, highlightthickness=1)
+            row_l.pack(fill="x", padx=22, pady=(12, 0))
+            Led(row_l, led, bg=SUNKEN, size=14).pack(side="left", padx=(10, 8), pady=10)
+            tk.Label(row_l, text=note, font=F_SMALL, fg=TEXT, bg=SUNKEN, anchor="w", justify="left",
+                     wraplength=390).pack(side="left", fill="x", expand=True, pady=8, padx=(0, 10))
+        row = tk.Frame(inner, bg=SURFACE)
+        row.pack(fill="x", padx=22, pady=(18, 18))
+        res = {"ok": False}
+
+        def ok():
+            res["ok"] = True
+            w.destroy()
+
+        self.button(row, cancel_text or _("Cancel"), w.destroy).pack(side="right", padx=(8, 0), ipadx=10)
+        ok_btn = self.button(row, ok_text or _("OK"), ok, primary=True)
+        ok_btn.pack(side="right", fill="x", expand=True)
+        w.protocol("WM_DELETE_WINDOW", w.destroy)
+        w.bind("<Escape>", lambda _e: w.destroy())
+        w.bind("<Return>", lambda _e: ok())
+        w.update_idletasks()
+        x = max(20, self.root.winfo_rootx() + (self.root.winfo_width() - w.winfo_reqwidth()) // 2)
+        y = max(20, self.root.winfo_rooty() + 80)
+        w.geometry(f"+{x}+{y}")
+        apply_titlebar_theme(w)
+        w.deiconify()
+        w.lift()
+        ok_btn.focus_set()
+        try:
+            w.grab_set()
+        except tk.TclError:
+            pass
+        self.root.wait_window(w)
+        return res["ok"]
+
+    def _edge_search_optin(self):
+        """v1.1.4: the edge search (Safest / Standard / Maximum) is opt-in - asked once per app start."""
+        ok = self._styled_confirm(
+            _("Enable edge search?"),
+            _("The edge search finds the real limit of every core and then adds a safety margin. That gives more "
+              "performance than your BIOS values, but every core has to touch its limit once."),
+            _("Expect several freezes during the run (on a 16-core CPU typically 5 to 10). They are harmless: "
+              "press reset and log in, the tuner continues by itself and never re-tests a value that failed. "
+              "BIOS-safe has no such risk."),
+            ok_text=_("Enable edge search"), cancel_text=_("Stay on BIOS-safe"))
+        if ok:
+            self._edge_optin = True
+            self.write_log("[i] Edge search enabled by the user (opt-in).")
+        return ok
 
     def _auto_resume_prompt(self, req, seconds=30):
         """Hint + 30 s countdown before an interrupted run continues by itself (v1.1.4), in the app's own look
@@ -2049,7 +2158,7 @@ class Ryzen9000SweetSpotApp:
             return
         try:
             if st.get("preset"):
-                self.select_preset(st["preset"])
+                self.select_preset(st["preset"], confirm=False)
             if st.get("goal"):
                 self.select_goal(st["goal"])
         except Exception:
@@ -2087,6 +2196,7 @@ class Ryzen9000SweetSpotApp:
             return
         r = autotuner.run_bridge(["--reset"])
         autotuner.remove_autostart()
+        autotuner.clear_resume_request()   # v1.1.4: also removes the auto-resume logon task
         self._last_result = None
         self.share_row.pack_forget()
         self.info_bios_link.pack_forget()

@@ -46,3 +46,8 @@ GEMINI.md
 .idea/
 *.local.*
 .env
+
+# never public: API keys / tokens (Release_OneClick keeps them encrypted outside the project folder)
+*Token*.txt
+*token*.txt
+keys.dat

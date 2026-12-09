@@ -23,7 +23,7 @@ echo === Publish %VER% to %REPO% ===
 where git >nul 2>&1
 if errorlevel 1 (
     echo FEHLER: git nicht gefunden. Bitte Git for Windows installieren.
-    pause
+    if not defined SWEETSPOT_AUTO pause
     exit /b 1
 )
 
@@ -31,7 +31,7 @@ rem ---- 1) Build up to date? ZIP + SHA must be newer than EVERY source/resource
 powershell -NoProfile -Command ^
   "$pkg='%PKG%'; if (-not (Test-Path '%NAME%.exe') -or -not (Test-Path '_internal') -or -not (Test-Path $pkg) -or -not (Test-Path '%SUMS%')) { exit 1 }" ^
   "$zipT=(Get-Item $pkg).LastWriteTime;" ^
-  "$src=Get-ChildItem -File -Include *.py,*.cpp,*.rc,*.manifest,*.bat,*.md -Path .\*;" ^
+  "$src=Get-ChildItem -File -Include *.py,*.cpp,*.h,*.rc,*.manifest,*.bat,*.md -Path .\*;" ^
   "$bin=Get-Item '%NAME%.exe','zen5_stress.exe','zen5_smu_bridge.exe';" ^
   "if (($src + $bin | Sort-Object LastWriteTime | Select-Object -Last 1).LastWriteTime -gt $zipT) { exit 1 }" ^
   "if ((Get-Item zen5_stress.exe).LastWriteTime -lt (Get-Item zen5_stress.cpp).LastWriteTime) { exit 1 }" ^
@@ -41,22 +41,22 @@ if errorlevel 1 (
     call Build_Windows.bat nopause
     if errorlevel 1 (
         echo BUILD FEHLGESCHLAGEN - nichts veroeffentlicht.
-        pause
+        if not defined SWEETSPOT_AUTO pause
         exit /b 1
     )
 )
 if not exist "%PKG%" (
     echo FEHLER: %PKG% fehlt nach dem Build.
-    pause
+    if not defined SWEETSPOT_AUTO pause
     exit /b 1
 )
 
 rem ---- 2) Public source tree -> Portable_Release (git working copy)
 if not exist "Portable_Release\.git" git init -b main Portable_Release >nul
-for %%f in (README.md CHANGELOG.md TESTER_GUIDE.md LICENSE .gitignore .gitlab-ci.yml) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
+for %%f in (README.md CHANGELOG.md TESTER_GUIDE.md LICENSE .gitignore .gitlab-ci.yml CODE_SIGNING_POLICY.md PRIVACY.md) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 for %%f in (app_ui.py autotuner.py smart_engine.py stress_pack.py preflight.py make_version_info.py) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 for %%f in (i18n.py i18n_de.py i18n_es.py i18n_fr.py i18n_pt.py i18n_uk.py i18n_zh.py i18n_ja.py i18n_hi.py i18n_ar.py) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
-for %%f in (zen5_smu_bridge.cpp zen5_stress.cpp zen5_smu_bridge.rc zen5_stress.rc zen5_engines.manifest) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
+for %%f in (zen5_smu_bridge.cpp zen5_pm_compat.h zen5_stress.cpp zen5_smu_bridge.rc zen5_stress.rc zen5_engines.manifest) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 for %%f in (Build_Windows.bat Build_Engines.bat Publish_GitLab.bat Start_Tuner.bat Quick_Check.bat verify.ps1) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 if exist "docs\release_notes\RELEASE_NOTES_%NOTESVER%.md" copy /y "docs\release_notes\RELEASE_NOTES_%NOTESVER%.md" "Portable_Release\" >nul
 robocopy "tests" "Portable_Release\tests" *.py *.cpp /XD __pycache__ /NFL /NDL /NJH /NJS /NP >nul
@@ -78,7 +78,7 @@ if errorlevel 1 (
   )
 )
 rem privacy guard: internal notes, AI-assistant context, editor settings and private config never go public (they stay on this PC)
-git rm -r -q --cached --ignore-unmatch -- "*_llm_kontextdatei*" "*CLAUDE.md" "*AGENTS.md" "*GEMINI.md" ".cursorrules" ".vscode" ".idea" "*.local.*" ".env" >nul 2>&1
+git rm -r -q --cached --ignore-unmatch -- "*_llm_kontextdatei*" "*CLAUDE.md" "*AGENTS.md" "*GEMINI.md" ".cursorrules" ".vscode" ".idea" "*.local.*" ".env" "*Token*.txt" "*token*.txt" "keys.dat" >nul 2>&1
 git add -A
 git commit -q -m "%VER%: see CHANGELOG.md / RELEASE_NOTES_%NOTESVER%.md" 2>nul
 git push gitlab HEAD:main
@@ -87,10 +87,20 @@ if errorlevel 1 (
     echo Hochladen abgelehnt: auf GitLab gibt es Commits, die hier fehlen.
     echo Es wird NICHTS ueberschrieben ^(kein Force-Push^). Bitte pruefen: cd Portable_Release ^& git fetch gitlab ^& git log HEAD..gitlab/main
     cd ..
-    pause
+    if not defined SWEETSPOT_AUTO pause
     exit /b 1
 )
+rem optional GitHub mirror (more visibility, same source): set GITHUB_MIRROR=https://github.com/<user>/ryzen9000-sweetspot-tuner.git
+rem once (setx GITHUB_MIRROR ...). Never force-pushes; a failure here does not stop the GitLab release.
+if defined GITHUB_MIRROR (
+    git remote get-url github >nul 2>&1 || git remote add github %GITHUB_MIRROR%
+    git push github HEAD:main
+    if errorlevel 1 (echo WARNUNG: GitHub-Spiegel nicht aktualisiert - GitLab ist trotzdem aktuell.) else (echo GitHub-Spiegel aktualisiert.)
+)
 cd ..
+
+rem Release_OneClick.bat (SWEETSPOT_AUTO=1) creates the GitLab release, uploads and runs VirusTotal itself
+if defined SWEETSPOT_AUTO exit /b 0
 
 rem ---- 3) Release page: notes template (placeholders) + SHA256 file open in Notepad
 echo.
@@ -108,4 +118,4 @@ start "" notepad "%~dp0docs\release_notes\RELEASE_NOTES_%NOTESVER%.md"
 start "" notepad "%~dp0%SUMS%"
 start "" "%REPO%/-/releases/new"
 start "" explorer "%~dp0release"
-pause
+if not defined SWEETSPOT_AUTO pause

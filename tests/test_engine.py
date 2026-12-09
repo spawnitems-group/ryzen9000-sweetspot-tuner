@@ -256,6 +256,39 @@ def main():
         se.time.time, se.time.sleep = real
         shutil.rmtree(work, ignore_errors=True)
 
+    # --- v1.1.4 firmware guard: tuned values belong to one BIOS/AGESA ---------------------------------------
+    print("\n[firmware guard]")
+    fw_dir = tempfile.mkdtemp(prefix="fwguard_")
+    sv = (at.VALUES_FILE, at.APPLY_PS1, at.APPLY_BAT, at.detect_cpu_info)
+    try:
+        at.VALUES_FILE = os.path.join(fw_dir, "sweetspot_values.json")
+        at.APPLY_PS1 = os.path.join(fw_dir, "apply_sweetspot.ps1")
+        at.APPLY_BAT = os.path.join(fw_dir, "apply_sweetspot.bat")
+        at.detect_cpu_info = lambda: {"ok": True, "smu_version": "0x00625400", "pm_version": "0x620205", "bridge_version": "1.2.0"}
+        res = {"co": [-10] * 16, "limits": {"ppt_w": 230, "tdc_a": 160, "edc_a": 225}, "bios_co_snapshot": [-5] * 16}
+        at.install_autostart(res, fw_dir)
+        v = se.read_json(at.VALUES_FILE)
+        check("values file records SMU + PM-table version", v.get("fw", {}).get("smu_version") == "0x00625400"
+              and v["fw"].get("pm_version") == "0x620205", v.get("fw"))
+        ps1 = open(at.APPLY_PS1, encoding="utf-8").read()
+        check("applier checks firmware before applying", ps1.index("Firmware guard") < ps1.index("Apply under crash canary"))
+        check("applier pauses on SMU / PM / BIOS-CO change", all(k in ps1 for k in (
+            "$fw.smu_version -ne $data.fw.smu_version", "$fw.pm_version -ne $data.fw.pm_version",
+            "$live -ne $snap -and $live -ne $applied", "firmware_changed")))
+        check("autostart_state: active values -> not disabled", at.autostart_state() == {"disabled": False, "reason": "", "detail": ""},
+              at.autostart_state())
+        v.update(disabled=True, disabled_reason="firmware_changed", firmware_change="SMU 0x00625400 -> 0x00625500")
+        se.atomic_write_json(at.VALUES_FILE, v)
+        st = at.autostart_state()
+        check("autostart_state reports BIOS update", st["disabled"] and st["reason"] == "firmware_changed" and "0x00625500" in st["detail"], st)
+        v.pop("disabled_reason"); v.pop("firmware_change")
+        se.atomic_write_json(at.VALUES_FILE, v)
+        check("autostart_state reports field pause", at.autostart_state()["reason"] == "field", at.autostart_state())
+        check("default preset is BIOS-safe", at.AutoTuner.__init__.__defaults__[0] == "safe")
+    finally:
+        at.VALUES_FILE, at.APPLY_PS1, at.APPLY_BAT, at.detect_cpu_info = sv
+        shutil.rmtree(fw_dir, ignore_errors=True)
+
     print("\nSUMMARY:", "ALL CHECKS PASSED" if not fails else f"{fails} CHECK(S) FAILED")
     return 1 if fails else 0
 

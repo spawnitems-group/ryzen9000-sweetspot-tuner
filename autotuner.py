@@ -28,7 +28,7 @@ APPLY_PS1 = os.path.join(WORK_DIR, "apply_sweetspot.ps1")
 APPLY_BAT = os.path.join(WORK_DIR, "apply_sweetspot.bat")
 TASK_NAME = "SpawnItems_Ryzen9000_SweetSpot_Apply"
 REPORT_FILE = os.path.join(WORK_DIR, "zen5_tuning_report.json")
-APP_VERSION = "1.1.4-alpha"
+APP_VERSION = "1.1.5-alpha"
 
 
 class KeepAwake:
@@ -82,6 +82,25 @@ def run_bridge(args, timeout=10):
 
 def detect_cpu_info():
     return run_bridge(["--info"], timeout=8)
+
+
+def firmware_id(info):
+    """The BIOS/AGESA fingerprint a tuning result belongs to (SMU firmware + PM-table version)."""
+    info = info or {}
+    return {"smu_version": info.get("smu_version"), "pm_version": info.get("pm_version"),
+            "bridge_version": info.get("bridge_version")}
+
+
+def autostart_state():
+    """Status of the saved daily values for the UI: None, or {'disabled': bool, 'reason': str, 'detail': str}."""
+    try:
+        v = smart_engine.read_json(VALUES_FILE)
+    except Exception:
+        return None
+    if not isinstance(v, dict):
+        return None
+    return {"disabled": bool(v.get("disabled")), "reason": v.get("disabled_reason") or ("field" if v.get("disabled") else ""),
+            "detail": v.get("firmware_change") or ""}
 
 
 _SHARED_DAEMON = None
@@ -242,6 +261,8 @@ def install_autostart(res, work_dir=WORK_DIR):
     """Installs a silent Windows logon + sleep-resume task with 15 s Crash Canary & per-core WHEA self-healing."""
     co = res.get("co") or []
     lim = res.get("limits") or {"ppt_w": 230, "tdc_a": 160, "edc_a": 225}
+    if not res.get("fw"):
+        res = dict(res, fw=firmware_id(detect_cpu_info()))
     smart_engine.atomic_write_json(VALUES_FILE, {
         "cpu": res.get("cpu") or "AMD Ryzen 9 9950X",
         "model_key": res.get("model_key") or "9950X",
@@ -255,6 +276,7 @@ def install_autostart(res, work_dir=WORK_DIR):
         "field_backoffs": 0,
         "crash_count": 0,
         "last_apply": datetime.datetime.now().isoformat(),
+        "fw": res.get("fw"),
     })
 
     ps1 = r"""# SpawnItems Ryzen 9000 Sweet-Spot - silent logon / sleep-resume applier (v1.1.0)
@@ -277,6 +299,30 @@ $data = [IO.File]::ReadAllText($valsPath) | ConvertFrom-Json
 if ($data.disabled) { Log "auto-apply disabled (re-validate in the app)"; exit 0 }
 if ($null -eq $data.field_backoffs) { $data | Add-Member -NotePropertyName field_backoffs -NotePropertyValue 0 -Force }
 if ($null -eq $data.crash_count) { $data | Add-Member -NotePropertyName crash_count -NotePropertyValue 0 -Force }
+
+# 0) Firmware guard (v1.1.4): tuned CO values belong to one BIOS/AGESA. After a BIOS update (SMU or PM-table
+#    version changed) or a changed BIOS Curve Optimizer, apply NOTHING and ask for a re-validation in the app.
+if ($data.fw) {
+    $fw = $null
+    try { $fw = (& $bridge --info) | ConvertFrom-Json } catch {}
+    if ($fw -and $fw.ok) {
+        $why = @()
+        if ($data.fw.smu_version -and $fw.smu_version -and $fw.smu_version -ne $data.fw.smu_version) { $why += ("SMU " + $data.fw.smu_version + " -> " + $fw.smu_version) }
+        if ($data.fw.pm_version -and $fw.pm_version -and $fw.pm_version -ne $data.fw.pm_version) { $why += ("PM table " + $data.fw.pm_version + " -> " + $fw.pm_version) }
+        if ($fw.co_readback_ok -and $data.bios_co_snapshot -and $fw.bios_co) {
+            $live = ($fw.bios_co -join ','); $snap = ($data.bios_co_snapshot -join ','); $applied = ($data.co -join ',')
+            if ($live -ne $snap -and $live -ne $applied) { $why += ("BIOS Curve Optimizer changed (" + $live + ")") }
+        }
+        if ($why.Count -gt 0) {
+            $data | Add-Member -NotePropertyName disabled -NotePropertyValue $true -Force
+            $data | Add-Member -NotePropertyName disabled_reason -NotePropertyValue 'firmware_changed' -Force
+            $data | Add-Member -NotePropertyName firmware_change -NotePropertyValue ($why -join '; ') -Force
+            Save $data
+            Log ("BIOS change detected -> nothing applied, auto-apply paused until re-validated: " + ($why -join '; '))
+            exit 0
+        }
+    }
+}
 
 function BackoffAll($why) {
     for ($i = 0; $i -lt $data.co.Count; $i++) { $data.co[$i] = [Math]::Min(0, [int]$data.co[$i] + 1) }
@@ -640,7 +686,7 @@ def clear_resume_request():
 class AutoTuner:
     def __init__(
         self,
-        preset="balanced",
+        preset="safe",
         goal="balanced",
         co_floor=-50,
         thermal_cap_c=90,
@@ -841,10 +887,17 @@ class AutoTuner:
         self.smt_stride = int(info.get("smt_stride") or 2)
         self.limits_writable = bool(info.get("pm_layout_known", False)) and bool(info.get("pm_ok", False))
         if not self.limits_writable:
-            self.log(
-                f"[WARN] PM table {info.get('pm_version')} is not a verified layout -> CO-only mode "
-                "(PPT/TDC/EDC stay as set in BIOS). Please report your BIOS version + zen5_probe report."
-            )
+            if info.get("pm_layout_compatible"):
+                self.log(
+                    f"[i] PM table {info.get('pm_version')} is new (BIOS/AGESA update) but passes every plausibility "
+                    "check -> temperatures/power are read in compatibility mode; PPT/TDC/EDC stay as set in BIOS. "
+                    "Please send an exported report so this version can be verified."
+                )
+            else:
+                self.log(
+                    f"[WARN] PM table {info.get('pm_version')} is not a verified layout -> CO-only mode "
+                    "(PPT/TDC/EDC stay as set in BIOS). Please report your BIOS version + zen5_probe report."
+                )
         self.cppc_ranks = [int(x) for x in (info.get("cppc_ranks") or [])]
         self.bios_co_snapshot = [int(x) for x in (info.get("bios_co") or [])]
         self.bios_limits_snapshot = (
@@ -893,6 +946,8 @@ class AutoTuner:
             if not (res and res.get("ok") and res.get("stable")):
                 ok_r = self.restore_bios_snapshot()
                 self.log("[SAFE] Restored pre-tuning BIOS CO/limits." if ok_r else "[WARN] Could not restore BIOS snapshot - reboot to return to BIOS values.")
+        if isinstance(res, dict):
+            res["fw"] = firmware_id(info)
         self.result_plain = res
 
         if res.get("ok") and res.get("stable"):
@@ -912,6 +967,7 @@ class AutoTuner:
                     "limits_writable": bool(res.get("limits_writable", True)),
                     "field_backoffs": 0, "crash_count": 0,
                     "last_apply": datetime.datetime.now().isoformat(),
+                    "fw": res.get("fw"),
                 })
             smart_engine.atomic_write_json(STATE_FILE, {
                 "phase": "completed", "result_plain": res, "saved_at": datetime.datetime.now().isoformat(),

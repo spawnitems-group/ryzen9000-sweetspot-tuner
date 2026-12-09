@@ -1,9 +1,10 @@
-# Tester Guide – Ryzen 9000 Sweet-Spot Tuner v1.1.2-alpha (Ryzen 9 9950X)
+# Tester Guide – Ryzen 9000 Sweet-Spot Tuner v1.1.5-alpha (Ryzen 9 9950X)
 
-Thanks for testing! This is the first full run on real silicon. It happens in **two steps**:
+Thanks for testing! It happens in **two steps**, plus a 3-minute check of the auto-resume:
 
 | Step | Duration | Changes anything? | Purpose |
 |---|---|---|---|
+| **0 – Auto-resume check** | ~3 min + 1 restart | **No** | The tuner reopens by itself after a reboot |
 | **A – Quick check** | ~15 min | **No** | New engines work on your 9950X; your current BIOS CO under the new, stricter stress engine |
 | **B – Full tuning** | ~2 h 20 min (Standard) | Only at runtime (SMU, volatile) | Measure + validate every core, pick power limits |
 
@@ -21,9 +22,15 @@ Supported CPU in v1.1: **Ryzen 9 9950X** (non-X3D). Other Ryzen 9000 models, inc
 
 ## Setup (once)
 
-1. Extract `Ryzen9000-SweetSpot-Tuner-v1.1.2-alpha-windows.zip` to e.g. `C:\Tools\Ryzen9000Tuner` (no special characters in the path).
+1. Extract `Ryzen9000-SweetSpot-Tuner-v1.1.5-alpha-windows.zip` to e.g. `C:\Tools\Ryzen9000Tuner` (no special characters in the path).
 2. Double-click **`Start_Tuner.bat`** and confirm the Administrator prompt.
 3. Click **Stress Pack & PawnIO → Set up …** and install **PawnIO + RyzenSMU.bin** (required), **Prime95** and **y-cruncher** (strongly recommended). All come from the official sources.
+
+## Step 0 – Auto-resume check (~3 min, changes nothing)
+
+1. Open a Command Prompt **as Administrator** in the tuner folder and run `Ryzen9000_SweetSpot_Tuner.exe --test-resume`. The app says "Test armed".
+2. Restart Windows and log in. Within about 30 s the tuner opens by itself, counts down 30 s and says **"Test passed"**.
+3. If nothing opens: note it in your report. The full run still works – after a freeze you would just start the tuner by hand.
 
 ## Step A – Quick check (~15 min, changes nothing)
 
@@ -35,7 +42,7 @@ Supported CPU in v1.1: **Ryzen 9 9950X** (non-X3D). Other Ryzen 9000 models, inc
 
 ## Step B – Full tuning (~2 h 20 min)
 
-1. In the app choose **1 = Balanced** and **2 = Standard**, then click **Start**.
+1. In the app choose **1 = Balanced** and **2 = Standard**, then click **Start**. Standard is an edge search: the app asks you once to enable it (BIOS-safe is the default for normal users).
 2. Leave the PC idle. Phase 5 ("Validating every core") is the longest part, and that's on purpose.
 
 ## What to send back (GitLab thread)
@@ -63,5 +70,6 @@ The startup task re-applies the result at logon and after sleep:
 * If Windows logs a WHEA 18/19 error, the affected core is backed off by +2 automatically.
 * After an unexpected shutdown, all cores go +1.
 * After 3 such corrections the task disables itself and asks you to re-run validation (Stability check → Saved Sweet-Spot, 60 min).
+* After a **BIOS update** (or a changed BIOS Curve Optimizer) nothing is applied; the app explains why and offers BIOS-safe.
 
 Everything is logged in `apply_log.txt`.

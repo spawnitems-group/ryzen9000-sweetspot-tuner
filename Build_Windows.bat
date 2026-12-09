@@ -8,10 +8,12 @@ set "PY=C:\Program Files\Python\python.exe"
 if not exist "%PY%" set "PY=python"
 set "NAME=Ryzen9000_SweetSpot_Tuner"
 
-echo === 1/4 Verify (syntax, unit tests, simulation) ===
+echo === 1/4 Verify (syntax, unit tests, translations, simulation) ===
 "%PY%" -W error -m py_compile app_ui.py autotuner.py smart_engine.py stress_pack.py preflight.py i18n.py
 if errorlevel 1 goto fail
 "%PY%" tests\test_engine.py
+if errorlevel 1 goto fail
+"%PY%" tests\test_i18n.py
 if errorlevel 1 goto fail
 "%PY%" tests\run_sim.py --seeds 8
 if errorlevel 1 goto fail

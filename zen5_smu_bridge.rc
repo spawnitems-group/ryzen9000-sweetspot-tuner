@@ -4,8 +4,8 @@
 #include <winver.h>
 
 1 VERSIONINFO
-FILEVERSION 1,1,1,0
-PRODUCTVERSION 1,1,1,0
+FILEVERSION 1,2,0,0
+PRODUCTVERSION 1,2,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS VOS_NT_WINDOWS32
@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "SpawnItems"
             VALUE "FileDescription", "Ryzen 9000 Sweet-Spot Tuner - SMU bridge (PawnIO RyzenSMU: Curve Optimizer and PBO limits, read-back verified)"
-            VALUE "FileVersion", "1.1.1.0"
+            VALUE "FileVersion", "1.2.0.0"
             VALUE "InternalName", "zen5_smu_bridge"
             VALUE "LegalCopyright", "Copyright (c) 2026 Patrik Mozejko (SpawnItems) - MIT License"
             VALUE "OriginalFilename", "zen5_smu_bridge.exe"
             VALUE "ProductName", "Ryzen 9000 Sweet-Spot Tuner"
-            VALUE "ProductVersion", "1.1.1"
+            VALUE "ProductVersion", "1.2.0"
             VALUE "Comments", "Open source: https://gitlab.com/spawnitems-group/ryzen9000-sweetspot-tuner"
         END
     END
