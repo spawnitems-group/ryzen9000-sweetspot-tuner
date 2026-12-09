@@ -64,7 +64,7 @@ def main():
                                  r'printf "Running BKT:  12%%\rRunning BKT:  Passed  Test Speed: 51.9%%\n"; '
                                  r'printf "Running BBP:  Passed\nRunning SFTv4:  Passed\nRunning VT3:  Passed\n"; exit 0' + "\n")
         check("pass with \\r progress fragments", r.get("ok") and r.get("passed") == 4 and not r.get("skipped"), r)
-        check("live lines in technical log", any("BKT: Passed" in ln for ln in logs) and any("PASS (4 tests" in ln for ln in logs), logs)
+        check("live lines in technical log", any("BKT: Passed" in ln for ln in logs) and any("PASS (4 test runs" in ln for ln in logs), logs)
         check("progress fragments not logged", not any("12%" in ln for ln in logs), logs)
         check("config + output files cleaned up", not any(f.startswith("_yc_core") for f in os.listdir(work)), os.listdir(work))
 

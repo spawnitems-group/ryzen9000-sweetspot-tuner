@@ -45,7 +45,7 @@ CO_FLOOR_HARD = -50
 CO_CEIL_HARD = 0
 STOCK_LIMITS = CPU_PROFILES[DEFAULT_MODEL]["stock_limits"]
 
-ENGINE_VERSION = "1.1.3"
+ENGINE_VERSION = "1.1.4"
 
 # ------------------------------------------------------------------------------------------------------
 # Presets. Durations are seconds. Design (v1.1.0, see CHANGELOG.md):
@@ -64,7 +64,7 @@ PRESET_CFG = {
         "top_boost_extra": 1,
         "floor_base_reserve": 4,
         "floor_cppc_spread": 3,
-        "probe_s": 14, "bisect_s": 16, "probe_yc_s": 15, "bisect_yc_s": 20, "confirm_s": 45, "confirm_floor_s": 30, "stretch_s": 2.5,
+        "probe_s": 14, "bisect_s": 16, "probe_yc_s": 15, "bisect_yc_s": 20, "long_yc_s": 30, "confirm_s": 45, "confirm_floor_s": 30, "stretch_s": 2.5,
         "edge_ext_mode": "all",
         "edge_c6_s": 20, "edge_ai_s": 20, "edge_p95_s": 40, "edge_yc_s": 40,
         "val_rounds": 2,
@@ -79,7 +79,7 @@ PRESET_CFG = {
         "top_boost_extra": 1,
         "floor_base_reserve": 2,
         "floor_cppc_spread": 3,
-        "probe_s": 10, "bisect_s": 12, "probe_yc_s": 12, "bisect_yc_s": 15, "confirm_s": 30, "confirm_floor_s": 20, "stretch_s": 2.0,
+        "probe_s": 10, "bisect_s": 12, "probe_yc_s": 12, "bisect_yc_s": 15, "long_yc_s": 20, "confirm_s": 30, "confirm_floor_s": 20, "stretch_s": 2.0,
         "edge_ext_mode": "all",
         "edge_c6_s": 15, "edge_ai_s": 15, "edge_p95_s": 30, "edge_yc_s": 30,
         "val_rounds": 1,
@@ -95,7 +95,7 @@ PRESET_CFG = {
         "top_boost_extra": 0,
         "floor_base_reserve": 1,
         "floor_cppc_spread": 2,
-        "probe_s": 10, "bisect_s": 12, "probe_yc_s": 12, "bisect_yc_s": 15, "confirm_s": 30, "confirm_floor_s": 20, "stretch_s": 2.0,
+        "probe_s": 10, "bisect_s": 12, "probe_yc_s": 12, "bisect_yc_s": 15, "long_yc_s": 20, "confirm_s": 30, "confirm_floor_s": 20, "stretch_s": 2.0,
         "edge_ext_mode": "risk",
         "edge_c6_s": 15, "edge_ai_s": 15, "edge_p95_s": 30, "edge_yc_s": 30,
         "val_rounds": 1,
@@ -109,9 +109,6 @@ PRESET_CFG = {
 
 def estimate_minutes(preset="balanced", model_key=DEFAULT_MODEL, power_mode="auto"):
     """Runtime estimate (minutes) for the UI, from the same formula the engine uses for its ETA."""
-    class _HwStub:
-        def is_aborted(self):
-            return False
     spec = CPU_PROFILES.get(model_key, CPU_PROFILES[DEFAULT_MODEL])
     eng = SmartEngine.__new__(SmartEngine)
     eng.pcfg = PRESET_CFG.get(preset, PRESET_CFG["balanced"])
@@ -120,6 +117,11 @@ def estimate_minutes(preset="balanced", model_key=DEFAULT_MODEL, power_mode="aut
     eng.power_mode = power_mode
     eng.use_ycruncher = True
     return int(round(SmartEngine._estimate_total_seconds(eng) / 60.0))
+
+# "BIOS-safe" (v1.1.4, Patrik's choice): no edge search at all. Target = the user's own BIOS CO per core, which
+# is validated with the Standard sequence and only relaxed (+1 per failure) - never deeper than BIOS.
+# Power limits stay untouched. Risk = the same as daily use of those BIOS values.
+PRESET_CFG["safe"] = dict(PRESET_CFG["balanced"], label="BIOS-safe", safe_bios=True)
 
 
 def build_goal_grid(goal, max_limits):
@@ -159,18 +161,50 @@ def atomic_write_json(path, obj):
     os.replace(tmp, path)
 
 
+def durable_overwrite_json(path, obj, size=512):
+    """Overwrites a tiny JSON file IN PLACE (constant size, no rename) and fsyncs it.
+    v1.1.4 field fix: atomic_write_json() ends with os.replace(); on NTFS that rename can still sit in the
+    lazy-writer cache when the CPU hard-locks a few seconds later, so the crash-guard marker was lost once
+    (PDX-Enigma log 29). An in-place overwrite of an existing file only changes data blocks, which fsync
+    (FlushFileBuffers) puts on disk before the CO is applied. Trailing spaces keep the JSON valid."""
+    data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    if len(data) < size:
+        data += b" " * (size - len(data))
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, data)
+        os.ftruncate(fd, len(data))
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+
+
 def _clamp_co(v, floor=CO_FLOOR_HARD):
     return max(int(floor), min(CO_CEIL_HARD, int(round(v))))
 
 
 def load_profile(work_dir):
+    """cpu_profile.json, with the durable crash marker (cpu_inflight.json, v1.1.4) merged into in_flight."""
     p = os.path.join(work_dir, "cpu_profile.json")
+    d = {}
     try:
         if os.path.isfile(p):
-            return read_json(p)
+            d = read_json(p)
+    except Exception:
+        d = {}
+    try:
+        m = os.path.join(work_dir, "cpu_inflight.json")
+        if os.path.isfile(m):
+            mk = read_json(m)
+            if isinstance(mk, dict) and isinstance(mk.get("in_flight"), dict):
+                d["in_flight"] = mk["in_flight"]
     except Exception:
         pass
-    return {}
+    return d
 
 
 class SmartEngine:
@@ -211,6 +245,9 @@ class SmartEngine:
 
         self.preset = preset if preset in PRESET_CFG else "balanced"
         self.pcfg = PRESET_CFG[self.preset]
+        self.safe_bios = bool(self.pcfg.get("safe_bios"))
+        if self.safe_bios:
+            power_mode = "keep"
         self.goal = goal if goal in ("gamer", "balanced", "eco") else "balanced"
         self.co_floor = max(int(self.spec["co_floor_hard"]), min(-10, int(co_floor)))
         self.thermal_cap_c = max(70, min(94, int(thermal_cap_c)))
@@ -247,6 +284,8 @@ class SmartEngine:
         self.gcfg = build_goal_grid(self.goal, self.max_limits)
 
         self.profile_path = os.path.join(work_dir, "cpu_profile.json")
+        self.marker_path = os.path.join(work_dir, "cpu_inflight.json")
+        self._session_open = False
         self.profile = self._load_profile()
         self._resume_init()
         self.core_co = [0] * self.num_cores
@@ -262,7 +301,6 @@ class SmartEngine:
         self._start_ts = time.time()
         self._eta_est_total = self._estimate_total_seconds()
         self._max_frac = 0.0
-        self._last_phase = "baseline"
 
     def _estimate_total_seconds(self):
         p = self.pcfg
@@ -273,6 +311,8 @@ class SmartEngine:
         p_step_s = p["probe_s"] + (p.get("probe_yc_s", 0) if yc_on else 0)
         b_step_s = p["bisect_s"] + (p.get("bisect_yc_s", 0) if yc_on else 0)
         search_s = n * (3.8 * p_step_s + 2.0 * b_step_s) + deep_cores * deep_s + (n - deep_cores) * p["confirm_s"]
+        if p.get("safe_bios"):
+            search_s = 0.0
         val_core_s = p["val_boost_s"] + p["val_trans_s"] + p["val_full_s"] + p["val_ai_s"] + p["val_p95_s"] + p["val_yc_s"]
         val_s = p["val_rounds"] * n * (val_core_s * 1.25 + 6.0)   # ~25 % repeats after failures
         soak_s = p["hard_all_s"] + p["core_hop_s"] + p["cold_soak_s"] + 30.0
@@ -283,7 +323,6 @@ class SmartEngine:
     def _emit_progress(self, frac, phase):
         frac = max(self._max_frac, min(0.995, float(frac)))
         self._max_frac = frac
-        self._last_phase = phase
         elapsed = max(1.0, time.time() - self._start_ts)
         if frac > 0.08:
             est_total = max(elapsed / frac, self._eta_est_total * (1.0 - frac * 0.5))
@@ -310,8 +349,27 @@ class SmartEngine:
                     base.update(d)
         except Exception:
             pass
-        # Check for interrupted crash from previous run!
+        # Check for interrupted crash from previous run! The in-place marker file is the durable source
+        # (v1.1.4); the copy inside cpu_profile.json is only a fallback for profiles written by v1.1.3.
+        session_was_open = False
+        try:
+            if os.path.isfile(self.marker_path):
+                m = read_json(self.marker_path)
+                if isinstance(m, dict) and isinstance(m.get("in_flight"), dict):
+                    base["in_flight"] = m["in_flight"]
+                session_was_open = isinstance(m, dict) and bool(m.get("session"))
+        except Exception:
+            pass
         infl = base.get("in_flight")
+        if session_was_open and not isinstance(infl, dict):
+            # Consistency check (v1.1.4): the previous search never finished, but no test step was running -
+            # freeze between two steps (idle at a deep CO) or the app was closed. Counted, no core blamed.
+            base["interruptions"] = int(base.get("interruptions", 0) or 0) + 1
+            base["last_interruption"] = datetime.datetime.now().isoformat()
+            try:
+                atomic_write_json(self.profile_path, base)
+            except OSError:
+                pass
         if isinstance(infl, dict) and infl.get("core") is not None and int(infl.get("core")) < 0:
             # Hard lock during an all-core soak / power test: no single core attributable -> on resume all
             # cores get +1 (more voltage). Prevents an endless hang loop in the same phase.
@@ -329,6 +387,10 @@ class SmartEngine:
         elif isinstance(infl, dict) and infl.get("core") is not None and infl.get("co") is not None:
             c = int(infl["core"])
             bad_co = int(infl["co"])
+            res = base.get("resume") if isinstance(base.get("resume"), dict) else None
+            if res is not None and 0 <= c < self.num_cores and ("bp" in infl or "fb" in infl):
+                # Search state travels with the durable marker: restore it even if the profile rename was lost.
+                res.setdefault("search", {})[str(c)] = [infl.get("bp"), infl.get("fb")]
             if 0 <= c < self.num_cores and bad_co < 0:
                 prior_c = sum(1 for cr in (base.get("crashes") or []) if isinstance(cr, dict) and cr.get("core") == c)
                 backoff = 5 if prior_c == 0 else 8
@@ -347,9 +409,22 @@ class SmartEngine:
                 atomic_write_json(self.profile_path, base)
             except OSError:
                 pass
+        try:
+            durable_overwrite_json(self.marker_path, {"in_flight": None, "session": False})
+            self._marker_last = {"in_flight": None, "session": False}
+        except OSError:
+            pass
         return base
 
     def _save_profile(self, in_flight=None):
+        # Marker FIRST and durable: it must be on disk before the CO it describes reaches the SMU.
+        mk = {"in_flight": in_flight, "session": bool(getattr(self, "_session_open", False))}
+        if mk != getattr(self, "_marker_last", None):
+            try:
+                durable_overwrite_json(self.marker_path, mk)
+                self._marker_last = mk
+            except OSError:
+                pass
         self.profile["in_flight"] = in_flight
         self.profile["bios_co_snapshot"] = list(self.bios_co)
         self.profile["bios_limits_snapshot"] = list(self.bios_limits)
@@ -373,7 +448,7 @@ class SmartEngine:
         crash-guard ceilings."""
         r = self.profile.get("resume") if isinstance(self.profile.get("resume"), dict) else None
         fresh = {"sig": self._resume_sig(), "ts": datetime.datetime.now().isoformat(), "baseline": None,
-                 "edges": {}, "co_now": {}, "power": None, "validated": {}, "validated_s": {},
+                 "edges": {}, "search": {}, "co_now": {}, "power": None, "validated": {}, "validated_s": {},
                  "backoffs": {}, "allcore_backoff": 0}
         ok = False
         if r and r.get("sig") == fresh["sig"]:
@@ -488,13 +563,16 @@ class SmartEngine:
         return el is not None and float(el) < 8.0
 
     def _test_core_step(self, core_id, co_val, mode="quick", seconds=6.0, check_stretch=False,
-                        deep_edge=False, probe_yc=False, probe_yc_s=0.0):
+                        deep_edge=False, probe_yc=False, probe_yc_s=0.0, search=None):
         """Tests one physical core at `co_val` with crash-guard protection, APIC-exact WHEA attribution,
         optional A-B-A Clock-Stretching Guard, fast y-cruncher probe, and optional deep verification."""
         if self._aborted():
             return {"ok": False, "aborted": True, "kind": "aborted"}
 
-        self._save_profile(in_flight={"core": core_id, "co": co_val, "mode": mode})
+        infl = {"core": core_id, "co": co_val, "mode": "deep" if deep_edge else mode}
+        if search is not None:
+            infl["bp"], infl["fb"] = search
+        self._save_profile(in_flight=infl)
         self.hw.core_update({"id": core_id, "ccd": self.core_to_ccd.get(core_id, 0), "co": co_val, "status": "testing"})
 
         try:
@@ -649,6 +727,9 @@ class SmartEngine:
 
         if self.profile.get("crashes"):
             self.hw.log(f"[GUARD] Crash Guard remembers {len(self.profile['crashes'])} prior hard reboot(s); learned core ceilings: {self.profile['core_ceilings']}")
+        if self.profile.get("interruptions"):
+            self.hw.log(f"[GUARD] {self.profile['interruptions']} interruption(s) outside a test step "
+                        "(freeze between steps or app closed) - counted, no core blamed.")
 
         # Reset to CO 0 and ceiling limits
         self._set_co_vec([0] * self.num_cores)
@@ -777,38 +858,95 @@ class SmartEngine:
         self._resume_store("edges", core_id, [edge, kind, safe])
         return edge, kind, safe
 
+    # v1.1.4 (PDX-Enigma logs 28-35): 12 s probes passed 5-25 points beyond the real edge, and the next
+    # step then hard-locked instead of failing cleanly (8 locks vs. 5 clean catches on CCD0). Beyond the
+    # user's own proven BIOS CO and beyond -20, every probe/bisect step now runs a longer y-cruncher pass
+    # and moves in steps of 2. Field-calibrated simulation (tests/run_sim.py): step size matters most
+    # (step 3: -6 %, step 2: -19 %, step 1: -35 % hard locks vs. v1.1.3; step 1 costs ~+50 min).
+    LONG_PROBE = True
+    LONG_PROBE_FROM = -20
+    LONG_PROBE_STEP = 2
+    BACKOFF_BISECT = True   # refine a fast (+5) deep-verify back-off, never testing fail+1
+
+    def _long_probe_zone(self, core_id, co_val):
+        if not self.LONG_PROBE:
+            return False
+        proven = min(0, int(self.bios_co[core_id]))
+        return co_val <= self.LONG_PROBE_FROM and co_val < proven
+
+    def _step_yc_seconds(self, core_id, co_val, key):
+        if not (self.use_ycruncher and self._yc_available):
+            return 0
+        if self._long_probe_zone(core_id, co_val):
+            return max(self.pcfg.get(key, 0), self.pcfg.get("long_yc_s", 0))
+        return self.pcfg.get(key, 0)
+
+    def _store_search(self, core_id, best_pass, fail_bound):
+        self._resume_store("search", core_id, [best_pass, fail_bound])
+
     def _find_core_wall(self, core_id, start_guess, deep_verify=True):
         """Finds the exact highest-magnitude passing CO (`core_edge`) for `core_id` down to `_core_floor(core_id)`
-        using bracket search + 1-step bisection + A-B-A Clock-Stretching Guard + deep edge verification."""
+        using bracket search + 1-step bisection + A-B-A Clock-Stretching Guard + deep edge verification.
+        Every probe/bisect result is persisted (resume["search"]) so a hard lock never repeats a known wall."""
         floor = self._core_floor(core_id)
         guess = _clamp_co(start_guess, floor)
         best_pass = 0
         fail_bound = None
         fail_kind = "hard"
+        skip_probe = False
+
+        # Resume an interrupted search (v1.1.4): values beyond the crash-guard ceiling are discarded.
+        part = (self.resume.get("search") or {}).get(str(core_id))
+        if isinstance(part, (list, tuple)) and len(part) == 2:
+            bp = int(part[0]) if part[0] is not None else 0
+            fb = int(part[1]) if part[1] is not None else None
+            if bp < floor:
+                bp = 0
+            if fb is not None and (fb <= floor or (bp < 0 and fb >= bp)):
+                fb = None   # beyond the ceiling (the guard is stricter) or inconsistent
+            if bp < 0 or fb is not None:
+                self.hw.log(f"   [RESUME] C{core_id}: search state pass {bp} / fail {fb} (ceiling {floor}) -> continuing")
+                best_pass, fail_bound = bp, fb
+                if fail_bound is not None or best_pass <= floor:
+                    skip_probe = True
+                elif best_pass < 0:
+                    step = self._probe_step(best_pass)
+                    if self._long_probe_zone(core_id, best_pass - step):
+                        step = min(step, self.LONG_PROBE_STEP)
+                    guess = max(floor, best_pass - step)
+                if fail_bound is not None and best_pass == 0 and fail_bound < 0:
+                    skip_probe = False
+                    guess = min(0, max(guess, fail_bound + 6))
+                    fail_bound = None
 
         # Step 1: Probe safely from start_guess downward (-5 / -4 / -3) with fast y-cruncher probe on every
         # step (when available) so real Zen 5 CO walls are caught cleanly BEFORE overshooting into hard-lock range.
         cur = guess
-        while not self._aborted():
-            yc_s = self.pcfg.get("probe_yc_s", 0) if (self.use_ycruncher and self._yc_available) else 0
+        while not skip_probe and not self._aborted():
+            yc_s = self._step_yc_seconds(core_id, cur, "probe_yc_s")
             st_s = self.pcfg["probe_s"] + (0 if yc_s > 0 else self.pcfg.get("probe_yc_s", 0))
             r = self._test_core_step(
                 core_id, cur, mode="quick", seconds=st_s, check_stretch=True,
-                deep_edge=False, probe_yc=bool(yc_s > 0), probe_yc_s=yc_s,
+                deep_edge=False, probe_yc=bool(yc_s > 0), probe_yc_s=yc_s, search=(best_pass, fail_bound),
             )
             if r.get("aborted"):
                 return 0, "aborted"
             if r.get("ok"):
                 best_pass = cur
+                self._store_search(core_id, best_pass, fail_bound)
                 self.hw.log(f"   [PROBE] C{core_id} @ {cur} -> PASS ({r.get('eff_mhz', 0):.0f} MHz)")
                 if cur <= floor:
                     break
                 if fail_bound is not None:
                     break
-                cur = max(floor, cur - self._probe_step(cur))
+                step = self._probe_step(cur)
+                if self._long_probe_zone(core_id, cur - step):
+                    step = min(step, self.LONG_PROBE_STEP)
+                cur = max(floor, cur - step)
             else:
                 fail_bound = cur
                 fail_kind = r.get("kind", "hard")
+                self._store_search(core_id, best_pass, fail_bound)
                 self.hw.log(f"   [WALL] C{core_id} @ {cur}: {r.get('reason')}")
                 if best_pass < 0 or cur >= 0:
                     break
@@ -823,56 +961,90 @@ class SmartEngine:
             hi = best_pass    # less negative (passing)
             while hi - lo > 1 and not self._aborted():
                 mid = (lo + hi) // 2
-                yc_s = self.pcfg.get("bisect_yc_s", 0) if (self.use_ycruncher and self._yc_available) else 0
+                yc_s = self._step_yc_seconds(core_id, mid, "bisect_yc_s")
                 st_s = self.pcfg["bisect_s"] + (0 if yc_s > 0 else self.pcfg.get("bisect_yc_s", 0))
                 r = self._test_core_step(
                     core_id, mid, mode="quick", seconds=st_s, check_stretch=True,
-                    deep_edge=False, probe_yc=bool(yc_s > 0), probe_yc_s=yc_s,
+                    deep_edge=False, probe_yc=bool(yc_s > 0), probe_yc_s=yc_s, search=(hi, lo),
                 )
                 if r.get("aborted"):
                     return 0, "aborted"
                 if r.get("ok"):
                     hi = mid
+                    self._store_search(core_id, hi, lo)
                     self.hw.log(f"   [BISECT] C{core_id} @ {mid} -> PASS")
                 else:
                     lo = mid
                     fail_kind = r.get("kind", "hard")
+                    self._store_search(core_id, hi, lo)
                     self.hw.log(f"   [BISECT] C{core_id} @ {mid} -> FAIL ({r.get('reason')})")
             best_pass = hi
+            fail_bound = lo
 
         # Step 2b: a single short pass at the deepest value is weak evidence -> confirm it with a second,
         # longer run (different patterns); on failure step back by 1 and confirm again.
         if not deep_verify and best_pass < 0 and not self._aborted():
             for _ in range(8):
                 r = self._test_core_step(core_id, best_pass, mode="full", seconds=self.pcfg["confirm_s"],
-                                         check_stretch=False, deep_edge=False)
+                                         check_stretch=False, deep_edge=False, search=(best_pass, fail_bound))
                 if r.get("aborted"):
                     return 0, "aborted"
                 if r.get("ok"):
                     break
                 self.hw.log(f"   [EDGE-CONFIRM] C{core_id} @ {best_pass} failed confirmation ({r.get('reason')}) -> {best_pass + 1}")
                 fail_kind = r.get("kind", "hard")
+                fail_bound = best_pass
                 best_pass = min(0, best_pass + 1)
+                self._store_search(core_id, best_pass, fail_bound)
                 if best_pass == 0:
                     break
 
         # Step 3: Deep Edge Confirmation (full + C6 transients + Zen 5 AI-GEMM + optional Prime95/y-cruncher)
         if deep_verify and best_pass < 0 and not self._aborted():
             confirm_s = self.pcfg["confirm_floor_s"] if best_pass <= floor else self.pcfg["confirm_s"]
+            fast_fail_at = None
             while best_pass < 0 and not self._aborted():
                 r = self._test_core_step(
                     core_id, best_pass, mode="full", seconds=confirm_s,
-                    check_stretch=True, deep_edge=True,
+                    check_stretch=True, deep_edge=True, search=(best_pass, fail_bound),
                 )
                 if r.get("aborted"):
                     return 0, "aborted"
                 if r.get("ok"):
                     break
                 step_back = 5 if r.get("fast_fail") else self.DEEP_BACKOFF
+                fast_fail_at = best_pass if r.get("fast_fail") else None
                 next_co = min(0, best_pass + step_back)
                 self.hw.log(f"   [EDGE-BACKOFF] C{core_id} @ {best_pass} failed deep verify ({r.get('reason')}) -> stepping to {next_co}")
                 fail_kind = r.get("kind", "hard")
+                fail_bound = best_pass
                 best_pass = next_co  # the value just above a deep failure is a likely hard-lock zone
+                self._store_search(core_id, best_pass, fail_bound)
+
+            # v1.1.4: the +5 jump after an instant y-cruncher crash skipped up to 4 values (C1: -24 -> -19,
+            # -20..-23 never tested). Refine with deep tests, but never at fail+1 (likely hard-lock zone).
+            if (self.BACKOFF_BISECT and fast_fail_at is not None and best_pass < 0
+                    and best_pass - fast_fail_at > 2 and not self._aborted()):
+                lo, hi = fast_fail_at, best_pass
+                while hi - lo > 2 and not self._aborted():
+                    mid = max(lo + 2, (lo + hi) // 2)
+                    if mid >= hi:
+                        break
+                    r = self._test_core_step(
+                        core_id, mid, mode="full", seconds=confirm_s,
+                        check_stretch=True, deep_edge=True, search=(hi, lo),
+                    )
+                    if r.get("aborted"):
+                        return 0, "aborted"
+                    if r.get("ok"):
+                        hi = mid
+                        self.hw.log(f"   [EDGE-REFINE] C{core_id} @ {mid} -> PASS (deep)")
+                    else:
+                        lo = mid
+                        fail_kind = r.get("kind", "hard")
+                        self.hw.log(f"   [EDGE-REFINE] C{core_id} @ {mid} -> FAIL ({r.get('reason')})")
+                    self._store_search(core_id, hi, lo)
+                best_pass = hi
 
         return best_pass, fail_kind
 
@@ -988,6 +1160,24 @@ class SmartEngine:
 
             ccd_vec = [self.core_co[c] for c in clist]
             self.hw.log(f"[CCD{ccd_i} COMPLETE] Safe CO: {ccd_vec}")
+
+    def _phase_bios_targets(self):
+        """BIOS-safe mode: per-core target = own BIOS CO (clamped to crash ceilings / earlier validation back-offs)."""
+        self._emit_progress(0.14, "searching")
+        self.hw.log("=== Phase 3/5: BIOS-safe mode - no edge search, target = your BIOS Curve Optimizer per core ===")
+        if all(int(v) >= 0 for v in self.bios_co):
+            self.hw.log("[i] BIOS CO is 0 on all cores -> this mode only verifies stock stability (nothing to gain).")
+        for c in range(self.num_cores):
+            target = min(0, max(int(self.bios_co[c]), self._core_floor(c)))
+            now = (self.resume.get("co_now") or {}).get(str(c))
+            if now is not None:
+                target = min(0, max(target, int(now)))
+            self.core_co[c] = target
+            self.core_edge[c] = target
+            self.core_edge_kind[c] = "bios"
+            self.hw.core_update({"id": c, "ccd": self.core_to_ccd.get(c, 0), "co": target, "status": "done"})
+        self._set_co_vec(self.core_co)
+        self.hw.log(f"[BIOS-SAFE] Targets: {self.core_co}")
 
     # ------------------------------------------------------------------ Phase 4: 2-Stage Precision PPT + Gaming-EDC Optimizer
     def _phase_power_optimizer(self):
@@ -1287,6 +1477,16 @@ class SmartEngine:
     # ------------------------------------------------------------------ Public Entry Point
     def search(self):
         self._start_ts = time.time()
+        self._session_open = True
+        self._save_profile(in_flight=None)
+        try:
+            return self._search()
+        finally:
+            # Python reaches this on every normal end, stop or exception - a hard lock never does.
+            self._session_open = False
+            self._save_profile(in_flight=None)
+
+    def _search(self):
         try:
             self._phase_baseline()
             if self._aborted():
@@ -1294,7 +1494,10 @@ class SmartEngine:
             self._phase_silicon_profiler()
             if self._aborted():
                 return {"ok": False, "aborted": True}
-            self._phase_per_core_search()
+            if self.safe_bios:
+                self._phase_bios_targets()
+            else:
+                self._phase_per_core_search()
             if self._aborted():
                 return {"ok": False, "aborted": True}
             self._phase_power_optimizer()

@@ -1,0 +1,264 @@
+"""Fast unit tests for SmartEngine's crash guard, resume and search helpers (no hardware, < 5 s).
+
+Covers the parts that decide what happens after a hard lock - the situations a simulation run only
+reaches by chance: durable crash marker, escalating ceilings, lost profile renames, all-core hangs,
+resume signature/age, persisted search state, edge refinement and the long-probe zone.
+Usage: python tests/test_engine.py     Exit code 0 = all checks passed.
+"""
+import datetime
+import json
+import os
+import random
+import shutil
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+import smart_engine as se  # noqa: E402
+from run_sim import REAL_BIOS_CO, SimHW, VClock  # noqa: E402
+
+fails = 0
+
+
+def check(name, cond, detail=""):
+    global fails
+    print(f"  [{'OK' if cond else 'FAIL'}] {name}" + (f" -> {detail}" if not cond else ""))
+    if not cond:
+        fails += 1
+
+
+def engine(work, preset="balanced", bios_co=None):
+    clock = VClock()
+    se.time.time = clock.time
+    se.time.sleep = clock.sleep
+    hw = SimHW([-30] * 16, clock, random.Random(1), work_dir=work)
+    return se.SmartEngine(hw=hw, work_dir=work, preset=preset, goal="balanced",
+                          bios_co=list(bios_co or REAL_BIOS_CO), bios_limits=(260, 165, 230), fmax_mhz=5950.0)
+
+
+def write_profile(eng, **changes):
+    prof = json.loads(json.dumps(eng.profile))
+    prof.update(changes)
+    with open(eng.profile_path, "w", encoding="utf-8") as f:
+        json.dump(prof, f)
+
+
+def scripted(eng, quick_ok, deep_ok):
+    """Replaces _test_core_step: quick_ok/deep_ok(co) -> bool. Returns the list of (co, deep) calls."""
+    seen = []
+
+    def fake(core_id, co_val, mode="quick", deep_edge=False, **kw):
+        seen.append((co_val, deep_edge))
+        ok = deep_ok(co_val) if deep_edge else quick_ok(co_val)
+        return {"ok": True, "eff_mhz": 5700.0} if ok else {"ok": False, "fast_fail": True, "reason": "exited 3221225477"}
+    eng._test_core_step = fake
+    return seen
+
+
+def main():
+    real = (se.time.time, se.time.sleep)
+    work = tempfile.mkdtemp(prefix="zen5unit_")
+    try:
+        print("durable crash marker")
+        p = os.path.join(work, "m.json")
+        se.durable_overwrite_json(p, {"in_flight": {"core": 3, "co": -27, "mode": "quick"}})
+        se.durable_overwrite_json(p, {"in_flight": None})
+        check("constant 512-byte size", os.path.getsize(p) == 512, os.path.getsize(p))
+        check("valid JSON after shorter overwrite", se.read_json(p) == {"in_flight": None})
+
+        print("crash guard")
+        d = os.path.join(work, "g")
+        os.makedirs(d)
+        eng = engine(d)
+        eng._save_profile(in_flight={"core": 5, "co": -25, "mode": "quick"})
+        eng = engine(d)
+        check("first lock -> ceiling crash + 5", eng.profile["core_ceilings"][5] == -20, eng.profile["core_ceilings"][5])
+        check("marker cleared after learning", se.read_json(eng.marker_path).get("in_flight") is None)
+        eng._save_profile(in_flight={"core": 5, "co": -18, "mode": "deep"})
+        eng = engine(d)
+        check("repeat lock on same core -> + 8", eng.profile["core_ceilings"][5] == -10, eng.profile["core_ceilings"][5])
+        check("both locks counted", len(eng.profile["crashes"]) == 2, len(eng.profile["crashes"]))
+        check("other cores untouched", eng.profile["core_ceilings"][4] == -50)
+
+        print("lost profile rename (log 29)")
+        d = os.path.join(work, "r")
+        os.makedirs(d)
+        eng = engine(d)
+        eng._save_profile(in_flight=None)
+        with open(eng.profile_path, encoding="utf-8") as f:
+            before = f.read()
+        eng._save_profile(in_flight={"core": 2, "co": -25, "mode": "quick", "bp": -24, "fb": -26})
+        with open(eng.profile_path, "w", encoding="utf-8") as f:
+            f.write(before)
+        check("UI sees the interruption (load_profile)", (se.load_profile(d).get("in_flight") or {}).get("co") == -25)
+        eng = engine(d)
+        check("lock learned from marker", eng.profile["core_ceilings"][2] == -20, eng.profile["core_ceilings"][2])
+
+        print("all-core hang")
+        d = os.path.join(work, "a")
+        os.makedirs(d)
+        eng = engine(d)
+        eng._resume_store("baseline", value={"gops": 1.0})
+        eng._save_profile(in_flight={"core": -1, "co": None, "mode": "soak"})
+        eng = engine(d)
+        check("all cores +1 on resume", eng.resume.get("allcore_backoff") == 1, eng.resume.get("allcore_backoff"))
+        check("no single-core ceiling", eng.profile["core_ceilings"] == [-50] * 16)
+
+        print("interruption outside a test step (consistency check)")
+        d = os.path.join(work, "i")
+        os.makedirs(d)
+        eng = engine(d)
+        eng._session_open = True
+        eng._save_profile(in_flight=None)            # search running, between two steps -> freeze
+        eng = engine(d)
+        check("counted as interruption", eng.profile.get("interruptions") == 1, eng.profile.get("interruptions"))
+        check("not counted as core lock", not eng.profile.get("crashes"))
+        check("session flag reset after load", se.read_json(eng.marker_path).get("session") is False)
+        eng = engine(d)
+        check("counted only once", eng.profile.get("interruptions") == 1, eng.profile.get("interruptions"))
+
+        print("resume signature and age")
+        d = os.path.join(work, "s")
+        os.makedirs(d)
+        eng = engine(d)
+        eng._resume_store("edges", 1, [-20, "hard", -17])
+        check("same settings -> resumed", engine(d).resume["edges"].get("1") == [-20, "hard", -17])
+        check("other preset -> fresh", engine(d, preset="rock_solid").resume["edges"] == {})
+        eng = engine(d)
+        old = (datetime.datetime.now() - datetime.timedelta(hours=49)).isoformat()
+        write_profile(eng, resume=dict(eng.resume, ts=old))
+        check("older than 48 h -> fresh", engine(d).resume["edges"] == {})
+
+        print("search state resume (log 30)")
+        d = os.path.join(work, "c")
+        os.makedirs(d)
+        eng = engine(d)
+        eng._store_search(2, -24, -26)
+        eng = engine(d)
+        seen = scripted(eng, lambda co: co >= -24, lambda co: co >= -24)
+        edge, _k = eng._find_core_wall(2, start_guess=-11, deep_verify=True)
+        check("continues with bisect, no new probe", seen[0] == (-25, False), seen[:3])
+        check("known wall -26 never re-tested", all(co > -26 for co, _dp in seen), seen)
+        check("edge -24", edge == -24, edge)
+        eng._save_profile(in_flight={"core": 2, "co": -25, "mode": "quick"})
+        eng = engine(d)
+        seen = scripted(eng, lambda co: co >= -19, lambda co: co >= -19)
+        eng._find_core_wall(2, start_guess=-11, deep_verify=True)
+        check("state beyond new ceiling (-20) dropped", all(co >= -20 for co, _dp in seen), seen)
+
+        print("edge refinement after +5 back-off (C1 replay)")
+        eng = engine(os.path.join(work, "e"))
+        seen = scripted(eng, lambda co: co >= -24, lambda co: co >= -21)
+        edge, _k = eng._find_core_wall(1, start_guess=-10, deep_verify=True)
+        deep = [co for co, dp in seen if dp]
+        check("refined to -20", edge == -20, (edge, deep))
+        check("fail+1 (-23) never deep-tested", -23 not in deep, deep)
+        eng.BACKOFF_BISECT = False
+        seen = scripted(eng, lambda co: co >= -24, lambda co: co >= -21)
+        eng.resume["search"] = {}
+        edge, _k = eng._find_core_wall(1, start_guess=-10, deep_verify=True)
+        check("switch off -> v1.1.3 result -19", edge == -19, edge)
+
+        print("long-probe zone")
+        eng = engine(os.path.join(work, "z"))
+        check("CCD0 (BIOS -12): -19 short", not eng._long_probe_zone(1, -19))
+        check("CCD0 (BIOS -12): -20 long", eng._long_probe_zone(1, -20))
+        check("CCD1 (BIOS -30): -30 short (proven)", not eng._long_probe_zone(9, -30))
+        check("CCD1 (BIOS -30): -31 long", eng._long_probe_zone(9, -31))
+        check("long y-cruncher 20 s (Standard)", eng._step_yc_seconds(1, -22, "probe_yc_s") == 20)
+        check("short y-cruncher 12 s outside", eng._step_yc_seconds(1, -16, "probe_yc_s") == 12)
+        print("BIOS-safe mode (no edge search)")
+        import run_sim
+        res = run_sim.run_one("safe", 11, edges=[v - 4 for v in REAL_BIOS_CO])      # BIOS values are stable
+        logs = "\n".join(res["_logs"])
+        check("finishes stable", res.get("ok") and res.get("stable"), res.get("reason"))
+        check("final CO = own BIOS CO", res["co"] == REAL_BIOS_CO, res["co"])
+        check("no probe / bisect / deep search", "[PROBE]" not in logs and "[BISECT]" not in logs and "[EDGE-" not in logs)
+        check("power limits untouched", res["limits"] == {"ppt_w": 260, "tdc_a": 165, "edc_a": 230}, res["limits"])
+        weak = list(REAL_BIOS_CO)
+        weak[3] = REAL_BIOS_CO[3] + 4                                                 # C3's BIOS value is unstable
+        res = run_sim.run_one("safe", 12, edges=weak)
+        check("unstable BIOS core relaxed, never deeper", res["co"][3] >= weak[3] and all(
+            v >= b for v, b in zip(res["co"], REAL_BIOS_CO)), res["co"])
+        check("UI estimate well below Standard", se.estimate_minutes("safe") < se.estimate_minutes("balanced"),
+              (se.estimate_minutes("safe"), se.estimate_minutes("balanced")))
+
+        print("auto-resume request (autotuner)")
+        import autotuner as at
+        import xml.etree.ElementTree as ET
+        saved = at.RESUME_REQUEST
+        at.RESUME_REQUEST = os.path.join(work, "resume_request.json")
+        try:
+            check("no request -> None", at.load_resume_request() is None)
+            at.save_resume_request({"preset": "balanced", "goal": "gamer", "co_floor": -50})
+            req = at.load_resume_request()
+            check("saved settings come back", req and req["settings"]["goal"] == "gamer", req)
+            d = se.read_json(at.RESUME_REQUEST)
+            d["app_version"] = "0.0.0"
+            se.atomic_write_json(at.RESUME_REQUEST, d)
+            check("other app version -> ignored", at.load_resume_request() is None)
+            d["app_version"] = at.APP_VERSION
+            d["ts"] = (datetime.datetime.now() - datetime.timedelta(hours=49)).isoformat()
+            se.atomic_write_json(at.RESUME_REQUEST, d)
+            check("older than 48 h -> ignored", at.load_resume_request() is None)
+            at.clear_resume_request()
+            check("cleared", not os.path.exists(at.RESUME_REQUEST))
+            ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+            root = ET.fromstring(at.resume_task_xml().split("?>", 1)[1])
+            check("task XML: logon trigger", root.find("t:Triggers/t:LogonTrigger", ns) is not None)
+            check("task XML: --resume argument", "--resume" in (root.findtext("t:Actions/t:Exec/t:Arguments", "", ns)))
+            check("task XML: no time limit (run takes hours)", root.findtext("t:Settings/t:ExecutionTimeLimit", "", ns) == "PT0S")
+            check("task XML: admin rights without UAC prompt",
+                  root.findtext("t:Principals/t:Principal/t:RunLevel", "", ns) == "HighestAvailable")
+        finally:
+            at.RESUME_REQUEST = saved
+
+        print("log archive, run-end marker, report export")
+        import zipfile
+        d = os.path.join(work, "logs_wd")
+        os.makedirs(d)
+        sv = (at.WORK_DIR, at.LOG_FILE, at.LOG_DIR)
+        at.WORK_DIR, at.LOG_FILE, at.LOG_DIR = d, os.path.join(d, "tuner_debug.log"), os.path.join(d, "logs")
+        try:
+            hdr = f"=== Ryzen 9000 Sweet-Spot Tuner v{at.APP_VERSION} (x) ===\n"
+            for i, end in enumerate([False, False, True]):     # 2 runs froze, 1 finished
+                with open(at.LOG_FILE, "w", encoding="utf-8") as f:
+                    f.write(hdr + "[PROBE] ...\n")
+                if end:
+                    at.log_run_end("stable")
+                os.utime(at.LOG_FILE, (1_800_000_000 + i * 60, 1_800_000_000 + i * 60))
+                at.rotate_log()
+            check("previous logs archived, none deleted", len(os.listdir(at.LOG_DIR)) == 3, os.listdir(at.LOG_DIR))
+            eng = engine(d)
+            eng._save_profile(in_flight={"core": 1, "co": -29, "mode": "quick"})
+            engine(d)                                    # learns 1 lock
+            cons = at.crash_consistency()
+            check("2 interrupted logs found", cons["interrupted_logs"] == 2, cons)
+            check("guard 1 lock < 2 interrupted -> inconsistent", cons["ok"] is False, cons)
+            eng = engine(d)
+            eng._session_open = True
+            eng._save_profile(in_flight=None)
+            engine(d)                                    # + 1 interruption between steps
+            check("lock + interruption = 2 -> consistent", at.crash_consistency()["ok"] is True, at.crash_consistency())
+            zp = os.path.join(work, "r.zip")
+            at.export_report(zp)
+            with zipfile.ZipFile(zp) as z:
+                nm = z.namelist()
+                summ = z.read("summary.txt").decode()
+            check("ZIP has summary, profile, marker, 3 archived logs",
+                  "cpu_profile.json" in nm and "cpu_inflight.json" in nm and sum(n.startswith("logs/") for n in nm) == 3, nm)
+            check("summary states consistency", "consistent: yes" in summ, summ)
+        finally:
+            at.WORK_DIR, at.LOG_FILE, at.LOG_DIR = sv
+    finally:
+        se.time.time, se.time.sleep = real
+        shutil.rmtree(work, ignore_errors=True)
+
+    print("\nSUMMARY:", "ALL CHECKS PASSED" if not fails else f"{fails} CHECK(S) FAILED")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -23,7 +23,7 @@ from i18n import _
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "Ryzen 9000 Sweet-Spot Tuner"
-APP_VERSION = "v1.1.3-alpha"
+APP_VERSION = "v1.1.4-alpha"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/ryzen9000-sweetspot-tuner"
@@ -130,13 +130,10 @@ def apply_palette(name="dark"):
     CURRENT_THEME = name if name in THEMES else "dark"
     g = globals()
     g.update(THEMES[CURRENT_THEME])
-    if "Led" in g:
-        Led.HALO = {LED_OK: HALO_OK, LED_WARN: HALO_WARN, LED_BAD: HALO_BAD, LED_OFF: SURFACE}
 
 
 apply_palette(os.environ.get("ZEN5_THEME") or i18n.saved_theme())
 
-F_TITLE = ("Bahnschrift", 19, "bold")
 F_HEAD = ("Bahnschrift", 11, "bold")
 F_BODY = ("Segoe UI", 10)
 F_BODY_B = ("Segoe UI Semibold", 10)
@@ -155,6 +152,7 @@ def _goals():
 
 def _presets():
     return [
+        ("safe", _("BIOS-safe"), _("No edge search: validates your own BIOS Curve Optimizer values core by core and only relaxes a core if it fails. Power limits stay as they are – no risk beyond your daily BIOS settings.")),
         ("rock_solid", _("Safest"), _("Edge +3 per core (+1 on top-boost cores), every core validated twice with the full sequence incl. Prime95 & y-cruncher. Ideal overnight.")),
         ("balanced", _("Standard"), _("Recommended – edge +2 per core (+1 on top-boost cores), every core validated once with the full sequence, then all-core soak.")),
         ("aggressive", _("Maximum"), _("Edge +1 per core with the same full validation – for enthusiasts & benchmarks. Standard is recommended for 24/7 use.")),
@@ -210,6 +208,7 @@ def _tips():
         "share": _("Opens a pre-filled GitLab Work Item with your anonymized Ryzen 9000 Dual-CCD profile and measured gains."),
         "log": _("Opens the full technical log (tuner_debug.log)."),
         "copylog": _("Copies the end of the technical log to the clipboard."),
+        "report": _("Saves one ZIP with all logs (including runs interrupted by a freeze), the result, the Crash Guard data and a consistency summary - ideal for bug reports."),
         "details": _("Shows / hides the live technical log."),
         "lang": _("Switch UI language (10 languages). The technical log always stays English."),
         "theme": _("Switch between Dark mode (default) and Light mode."),
@@ -401,8 +400,6 @@ class RoundButton(tk.Canvas):
 
 
 class Led(tk.Canvas):
-    HALO = {}
-
     def __init__(self, parent, color=None, bg=None, size=14):
         color = LED_OFF if color is None else color
         bg = SURFACE if bg is None else bg
@@ -597,7 +594,10 @@ class Ryzen9000SweetSpotApp:
         self.refresh_status()
         self.refresh_pack_status()
         self.show_last_result()
-        self.root.after(600, self.show_interrupted_run)
+        if "--test-resume" in sys.argv:
+            self.root.after(600, self._arm_resume_test)
+        else:
+            self.root.after(600, self.show_interrupted_run)
         self._schedule_idle_poll()
 
     def _schedule_idle_poll(self):
@@ -995,6 +995,7 @@ class Ryzen9000SweetSpotApp:
         self.details_lbl.pack(side="left")
         tip(self.link(dl, _("Copy log"), self.copy_log), TIPS["copylog"]).pack(side="right")
         tip(self.link(dl, _("Open log file"), self.open_debug_log), TIPS["log"]).pack(side="right", padx=(0, 14))
+        tip(self.link(dl, _("Export report"), self.export_report), TIPS["report"]).pack(side="right", padx=(0, 14))
 
         self.log_frame = tk.Frame(right, bg=LOG_BG, highlightbackground=LINE, highlightthickness=1)
         lsb = tk.Scrollbar(self.log_frame, relief="flat", bd=0, troughcolor=LOG_BG, bg=RAISED, activebackground=LINE_STRONG)
@@ -1670,7 +1671,8 @@ class Ryzen9000SweetSpotApp:
                     return False
         return True
 
-    def start_tuning(self):
+    def start_tuning(self, auto=False):
+        """auto=True: continuation after a reboot (the 30 s countdown already informed the user)."""
         if self.is_running:
             return
         if not autotuner.is_admin():
@@ -1684,9 +1686,9 @@ class Ryzen9000SweetSpotApp:
         if not info.get("pawnio_ready"):
             self.open_pack_popup()
             return
-        if not self.preflight_dialog():
+        if not auto and not self.preflight_dialog():
             return
-        if not messagebox.askokcancel(
+        if not auto and not messagebox.askokcancel(
             _("Before you start"),
             _("Please check two BIOS settings first:\n\n"
               "• Curve Shaper: set to Auto (no manual offsets). Its offsets add on top of the Curve Optimizer "
@@ -1723,6 +1725,15 @@ class Ryzen9000SweetSpotApp:
         except ValueError:
             man_lim = smart_engine.STOCK_LIMITS
 
+        settings = {
+            "preset": self.preset, "goal": self.goal, "power_mode": self.power_mode, "co_floor": co_floor,
+            "thermal_cap": tcap, "manual_limits": list(man_lim), "p95": self.opt_p95, "yc": self.opt_yc,
+            "weak_first": self.opt_weak_first, "autostart": self.opt_auto,
+        }
+        if autotuner.save_resume_request(settings) and autotuner.register_resume_task():
+            self.write_log("[i] Auto-resume armed: if the PC freezes, the tuner reopens after the next Windows logon "
+                           "and continues after a 30 s countdown (can be cancelled).")
+
         def worker():
             res = err = None
             try:
@@ -1743,6 +1754,10 @@ class Ryzen9000SweetSpotApp:
                         autotuner.run_bridge(["--reset"])
                 except Exception:
                     pass
+            autotuner.clear_resume_request()   # run is over (stable, stopped or failed) -> no auto-resume
+            status = ("error" if err else "stable" if (res and res.get("ok") and res.get("stable"))
+                      else "stopped" if (res and res.get("aborted")) else "not stable")
+            autotuner.log_run_end(status)
 
             def finish():
                 self.is_running = False
@@ -1892,6 +1907,10 @@ class Ryzen9000SweetSpotApp:
             pass
 
     def show_interrupted_run(self):
+        req = autotuner.load_resume_request()
+        if req and not self.is_running:
+            self._auto_resume_prompt(req)
+            return
         pr = smart_engine.load_profile(autotuner.WORK_DIR).get("in_flight")
         if not pr:
             return
@@ -1902,9 +1921,154 @@ class Ryzen9000SweetSpotApp:
         else:
             msg = _("The previous run was interrupted during a test on Core {c} at CO {co}.\n\n"
                     "Press Start again with the same settings – the run continues where it stopped, and the Crash "
-                    "Guard keeps Core {c} at least 3 steps away from the value that crashed.").format(
+                    "Guard keeps Core {c} at least 5 steps away from the value that crashed.").format(
                 c=pr.get("core"), co=pr.get("co"))
         messagebox.showinfo(_("Last run interrupted"), msg, parent=self.root)
+
+    def _auto_resume_prompt(self, req, seconds=30):
+        """Hint + 30 s countdown before an interrupted run continues by itself (v1.1.4), in the app's own look
+        (same frame, logo header, fonts, round buttons and progress pill as the startup banner)."""
+        pr = smart_engine.load_profile(autotuner.WORK_DIR).get("in_flight") or {}
+        last = ""
+        try:
+            if pr.get("core") is not None and int(pr["core"]) >= 0:
+                last = _("Last test: Core {c} at CO {co}. The Crash Guard keeps this core at least 5 steps "
+                         "away from that value.").format(c=pr.get("core"), co=pr.get("co"))
+        except (TypeError, ValueError):
+            pass
+        w = tk.Toplevel(self.root)
+        w.withdraw()
+        w.title(_("Continue tuning"))
+        w.configure(bg=LINE_STRONG)
+        w.transient(self.root)
+        w.resizable(False, False)
+        inner = tk.Frame(w, bg=SURFACE)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+        top = tk.Frame(inner, bg=SURFACE)
+        top.pack(fill="x", padx=22, pady=(16, 10))
+        SpawnItemsLogo(top, size=22, bg=SURFACE).pack(side="left")
+        tk.Label(top, text="SpawnItems", font=("Bahnschrift SemiBold Condensed", 14, "bold"),
+                 fg=TEXT, bg=SURFACE).pack(side="left", padx=(7, 0))
+        tk.Label(top, text="  " + APP_VERSION + "  ", font=("Segoe UI Semibold", 8),
+                 fg=ACCENT_INK, bg=ACCENT_SOFT, pady=3).pack(side="right")
+        tk.Frame(inner, bg=LINE, height=1).pack(fill="x", padx=22)
+
+        tk.Label(inner, text=_("Continue tuning"), font=("Bahnschrift SemiBold Condensed", 21, "bold"),
+                 fg=TEXT, bg=SURFACE, anchor="w").pack(fill="x", padx=22, pady=(14, 0))
+        tk.Label(inner, text=_("The last tuning run was interrupted - most likely the PC froze during the edge search. "
+                               "This is expected and harmless."),
+                 font=F_BODY, fg=MUTED, bg=SURFACE, anchor="w", justify="left", wraplength=440).pack(fill="x", padx=22, pady=(4, 0))
+        if last:
+            row_l = tk.Frame(inner, bg=SUNKEN, highlightbackground=LINE, highlightthickness=1)
+            row_l.pack(fill="x", padx=22, pady=(12, 0))
+            Led(row_l, LED_WARN, bg=SUNKEN, size=14).pack(side="left", padx=(10, 8), pady=10)
+            tk.Label(row_l, text=last, font=F_SMALL, fg=TEXT, bg=SUNKEN, anchor="w", justify="left",
+                     wraplength=390).pack(side="left", fill="x", expand=True, pady=8, padx=(0, 10))
+
+        cnt = tk.Label(inner, text="", font=F_BODY_B, fg=ACCENT_INK, bg=SURFACE, anchor="w")
+        cnt.pack(fill="x", padx=22, pady=(16, 6))
+        bar = AppleProgressBar(inner, height=7, bg=SURFACE)
+        bar.pack(fill="x", padx=22)
+
+        row = tk.Frame(inner, bg=SURFACE)
+        row.pack(fill="x", padx=22, pady=(16, 18))
+        state = {"left": int(seconds), "job": None, "done": False}
+
+        def close():
+            state["done"] = True
+            if state["job"] is not None:
+                try:
+                    w.after_cancel(state["job"])
+                except Exception:
+                    pass
+            w.destroy()
+
+        def go():
+            if state["done"]:
+                return
+            close()
+            self._resume_with(req.get("settings") or {})
+
+        def cancel():
+            if state["done"]:
+                return
+            close()
+            autotuner.clear_resume_request()
+            self.write_log("[i] Auto-resume cancelled. Press Start with the same settings to continue manually.")
+
+        self.button(row, _("Cancel"), cancel).pack(side="right", padx=(8, 0), ipadx=10)
+        go_btn = self.button(row, _("Continue now"), go, primary=True)
+        go_btn.pack(side="right", fill="x", expand=True)
+
+        def tick():
+            if state["done"]:
+                return
+            if state["left"] <= 0:
+                go()
+                return
+            cnt.config(text=_("Continuing automatically in {s} s with the same settings ...").format(s=state["left"]))
+            bar.set(1.0 - (state["left"] - 1) / float(max(1, seconds)))
+            state["left"] -= 1
+            state["job"] = w.after(1000, tick)
+
+        w.protocol("WM_DELETE_WINDOW", cancel)
+        w.bind("<Escape>", lambda _e: cancel())
+        w.bind("<Return>", lambda _e: go())
+        w.update_idletasks()
+        x = max(20, self.root.winfo_rootx() + (self.root.winfo_width() - w.winfo_reqwidth()) // 2)
+        y = max(20, self.root.winfo_rooty() + 80)
+        w.geometry(f"+{x}+{y}")
+        apply_titlebar_theme(w)
+        w.deiconify()
+        w.lift()
+        go_btn.focus_set()
+        tick()
+
+    def _arm_resume_test(self):
+        """Dry run of the auto-resume chain on ANY PC (no Ryzen 9000 needed): logon task -> app -> countdown.
+        Start: Ryzen9000_SweetSpot_Tuner.exe --test-resume, then restart Windows and log in."""
+        if not autotuner.is_admin():
+            messagebox.showwarning(_("Administrator required"), _("Please run Ryzen 9000 Sweet-Spot Tuner as Administrator."), parent=self.root)
+            return
+        ok = autotuner.save_resume_request({"dry_run": True}) and autotuner.register_resume_task()
+        self.write_log(f"[TEST] Auto-resume test armed: {'OK' if ok else 'FAILED (task could not be created)'}")
+        if ok:
+            messagebox.showinfo(_("Auto-resume test"), _("Test armed. Restart Windows and log in: within about 30 s the tuner should open by itself "
+                                                         "and show the countdown. Nothing is tuned in this test."), parent=self.root)
+        else:
+            messagebox.showerror(_("Auto-resume test"), _("The Windows logon task could not be created."), parent=self.root)
+
+    def _resume_with(self, st):
+        """Restores the settings of the interrupted run and starts it without the confirmation dialogs."""
+        if st.get("dry_run"):
+            autotuner.clear_resume_request()
+            self.write_log("[TEST] Auto-resume test PASSED: logon task opened the tuner and the countdown finished.")
+            messagebox.showinfo(_("Auto-resume test"), _("Test passed: the tuner reopened after logon and the countdown worked. "
+                                                         "The logon task has been removed."), parent=self.root)
+            return
+        try:
+            if st.get("preset"):
+                self.select_preset(st["preset"])
+            if st.get("goal"):
+                self.select_goal(st["goal"])
+        except Exception:
+            pass
+        if st.get("power_mode"):
+            try:
+                self.select_power(st["power_mode"])
+            except Exception:
+                self.power_mode = st["power_mode"]
+        self.co_floor_val = str(st.get("co_floor", self.co_floor_val))
+        self.thermal_cap_val = str(st.get("thermal_cap", self.thermal_cap_val))
+        ml = st.get("manual_limits") or []
+        if len(ml) == 3:
+            self.man_ppt, self.man_tdc, self.man_edc = (str(int(x)) for x in ml)
+        self.opt_p95 = bool(st.get("p95", self.opt_p95))
+        self.opt_yc = bool(st.get("yc", self.opt_yc))
+        self.opt_weak_first = bool(st.get("weak_first", self.opt_weak_first))
+        self.opt_auto = bool(st.get("autostart", self.opt_auto))
+        self.start_tuning(auto=True)
 
     def restore_bios_snapshot(self):
         if self.is_running:
@@ -1948,6 +2112,23 @@ class Ryzen9000SweetSpotApp:
     def open_debug_log(self):
         if os.path.isfile(autotuner.LOG_FILE):
             os.startfile(autotuner.LOG_FILE)
+
+    def export_report(self):
+        import datetime as _dt
+        name = f"Ryzen9000_Tuner_Report_{_dt.datetime.now().strftime('%Y%m%d_%H%M')}.zip"
+        dest = filedialog.asksaveasfilename(parent=self.root, initialdir=autotuner.WORK_DIR, initialfile=name,
+                                            defaultextension=".zip", filetypes=[("ZIP", "*.zip")])
+        if not dest:
+            return
+        try:
+            cons = autotuner.export_report(dest)
+        except OSError as e:
+            messagebox.showerror(_("Export report"), str(e), parent=self.root)
+            return
+        self.write_log(f"[i] Report saved: {dest} | logs {cons['logs']}, interrupted {cons['interrupted_logs']}, "
+                       f"guard locks {cons['guard_locks']}, other interruptions {cons['other_interruptions']}, "
+                       f"consistent {'yes' if cons['ok'] else 'NO'}")
+        self.lastline.config(text=_("Report saved."))
 
     def copy_log(self):
         txt = self.log_text.get("1.0", "end-1c")[-4000:]

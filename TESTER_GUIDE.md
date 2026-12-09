@@ -45,14 +45,14 @@ Supported CPU in v1.1: **Ryzen 9 9950X** (non-X3D). Other Ryzen 9000 models, inc
 | `quick_check_report.txt` | Step A |
 | Result of the 10-min stability check (screenshot or the last lines of `tuner_debug.log`) | Step A |
 | **`zen5_tuning_report.json`** | Step B – CO per core, measured edges, validation minutes, back-offs, limits, before/after |
-| **`tuner_debug.log`** | Step B – full technical log |
+| **Report ZIP** (button **Export report** next to *Open log file*) | Step B – all logs incl. runs interrupted by a freeze, result, crash-guard data |
 | `BIOS_Manuelle_Werte.txt` (optional) | Step B |
 | A few lines: anything odd? temperatures? any hang or reboot? | – |
 | **`apply_log.txt`** after a few days of normal use | Daily use (only if you keep the values) |
 
 ## If something goes wrong
 
-* **The PC freezes or reboots mid-run:** this can happen during the edge search (a core probed past its limit freezes before any bit error is visible) and is harmless. Reboot, open the tuner and press **Start** again **with the same settings**. It **continues where it stopped**, and the crash guard keeps that core at least 3 steps away from the value that froze. Please mention every freeze in your report (core + value are in `tuner_debug.log`).
+* **The PC freezes or reboots mid-run:** this can happen during the edge search (a core probed past its limit freezes before any bit error is visible) and is harmless. Press reset if needed and log in to Windows: the tuner **opens by itself**, shows the last test and **continues after a 30 s countdown with the same settings** (you can cancel). The crash guard keeps that core at least 5 steps away from the value that froze. Logs of interrupted runs are kept in `logs\`; at the end, just send the **Export report** ZIP.
 * **You want your old state back:** **More options → Restore starting BIOS CO & limits**, or simply reboot (SMU values are not permanent; after a reboot your BIOS values are active).
 * **Remove the auto-apply task:** **Back to factory** removes the startup task and sets CO 0 / stock limits until the next reboot.
 

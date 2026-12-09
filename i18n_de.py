@@ -1,5 +1,5 @@
 """German (Deutsch) translations for Ryzen 9000 Sweet-Spot Tuner (v1.1.1). Keys = English UI source text.
-Coverage: 193/193 UI strings; missing entries fall back to English (see i18n.py)."""
+Coverage: 208/208 UI strings; missing entries fall back to English (see i18n.py)."""
 
 T = {
     'Max Gaming: keeps the 230 W AMD stock ceiling (or up to 260 W if already set in BIOS) and checks EDC headroom with an 8-thread CCD0 gaming load.': 'Max Gaming: behält die AMD-Werksgrenze von 230 W (oder bis 260 W, falls im BIOS gesetzt) und prüft den EDC-Spielraum mit einer 8-Thread-Gaming-Last auf CCD0.',
@@ -139,7 +139,7 @@ T = {
     'These programs can distort Ryzen 9000 boost measurements or fight over SMU access:\n\n{list}\n\nClose them now? (Yes = close & start, No = start anyway, Cancel = abort)': 'Diese Programme können Ryzen-9000-Boost-Messungen verfälschen oder um den SMU-Zugriff konkurrieren:\n\n{list}\n\nJetzt schließen? (Ja = schließen & starten, Nein = trotzdem starten, Abbrechen = abbrechen)',
     'Torture-testing all 16 cores with AVX-512, AI-GEMM & Cross-CCD Core-Hopping ({m} min) ...': 'Alle 16 Kerne im Stresstest mit AVX-512, KI-GEMM & Cross-CCD-Core-Hopping ({m} min) …',
     'The previous run was interrupted during an all-core test ({mode}).\n\nPress Start again with the same settings – the run continues where it stopped and all cores get +1 more voltage as a precaution.': 'Der letzte Durchlauf wurde während eines All-Core-Tests ({mode}) unterbrochen.\n\nDrücke erneut Start mit denselben Einstellungen – der Lauf macht dort weiter, wo er aufgehört hat, und alle Kerne bekommen vorsorglich +1 mehr Spannung.',
-    'The previous run was interrupted during a test on Core {c} at CO {co}.\n\nPress Start again with the same settings – the run continues where it stopped, and the Crash Guard keeps Core {c} at least 3 steps away from the value that crashed.': 'Der letzte Durchlauf wurde während eines Tests auf Kern {c} bei CO {co} unterbrochen.\n\nDrücke erneut Start mit denselben Einstellungen – der Lauf macht dort weiter, wo er aufgehört hat, und der Crash-Schutz hält Kern {c} mindestens 3 Stufen vom abgestürzten Wert entfernt.',
+    'The previous run was interrupted during a test on Core {c} at CO {co}.\n\nPress Start again with the same settings – the run continues where it stopped, and the Crash Guard keeps Core {c} at least 5 steps away from the value that crashed.': 'Der letzte Durchlauf wurde während eines Tests auf Kern {c} bei CO {co} unterbrochen.\n\nDrücke erneut Start mit denselben Einstellungen – der Lauf macht dort weiter, wo er aufgehört hat, und der Crash-Schutz hält Kern {c} mindestens 5 Stufen vom abgestürzten Wert entfernt.',
     'BIOS values (.txt)': 'BIOS-Werte (.txt)',
     'Copy result': 'Ergebnis kopieren',
     'Share (GitLab)': 'Teilen (GitLab)',
@@ -195,4 +195,19 @@ T = {
     'Open technical details for diagnostics.': 'Öffne die technischen Details zur Diagnose.',
     'Zero bit errors & zero WHEA events in {m} min (max {t} °C).': 'Null Bitfehler & null WHEA-Ereignisse in {m} min (max. {t} °C).',
     '~{s} s left': '~{s} s übrig',
+    'The last tuning run was interrupted - most likely the PC froze during the edge search. This is expected and harmless.': 'Der letzte Tuning-Lauf wurde unterbrochen – höchstwahrscheinlich ist der PC bei der Kantensuche eingefroren. Das ist erwartet und harmlos.',
+    'Last test: Core {c} at CO {co}. The Crash Guard keeps this core at least 5 steps away from that value.': 'Letzter Test: Kern {c} bei CO {co}. Der Crash-Schutz hält diesen Kern mindestens 5 Stufen von diesem Wert entfernt.',
+    'Continue tuning': 'Tuning fortsetzen',
+    'Continue now': 'Jetzt fortsetzen',
+    'Continuing automatically in {s} s with the same settings ...': 'Automatisch weiter in {s} s mit denselben Einstellungen …',
+    'Cancel': 'Abbrechen',
+    'Export report': 'Bericht exportieren',
+    'Saves one ZIP with all logs (including runs interrupted by a freeze), the result, the Crash Guard data and a consistency summary - ideal for bug reports.': 'Speichert eine ZIP mit allen Logs (auch von Läufen, die durch einen Freeze unterbrochen wurden), dem Ergebnis, den Crash-Guard-Daten und einer Konsistenz-Zusammenfassung – ideal für Fehlerberichte.',
+    'Report saved.': 'Bericht gespeichert.',
+    'BIOS-safe': 'BIOS-sicher',
+    'No edge search: validates your own BIOS Curve Optimizer values core by core and only relaxes a core if it fails. Power limits stay as they are – no risk beyond your daily BIOS settings.': 'Ohne Kantensuche: prüft deine eigenen BIOS-Curve-Optimizer-Werte Kern für Kern und lockert einen Kern nur, wenn er Fehler zeigt. Power-Limits bleiben unverändert – kein Risiko über deine alltäglichen BIOS-Einstellungen hinaus.',
+    'Auto-resume test': 'Test Auto-Fortsetzen',
+    'Test armed. Restart Windows and log in: within about 30 s the tuner should open by itself and show the countdown. Nothing is tuned in this test.': 'Test vorbereitet. Starte Windows neu und melde dich an: Nach etwa 30 s sollte sich der Tuner von selbst öffnen und den Countdown zeigen. In diesem Test wird nichts getunt.',
+    'The Windows logon task could not be created.': 'Die Windows-Anmeldeaufgabe konnte nicht angelegt werden.',
+    'Test passed: the tuner reopened after logon and the countdown worked. The logon task has been removed.': 'Test bestanden: Der Tuner hat sich nach der Anmeldung selbst geöffnet und der Countdown lief. Die Anmeldeaufgabe wurde entfernt.',
 }

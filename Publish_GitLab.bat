@@ -53,7 +53,7 @@ if not exist "%PKG%" (
 
 rem ---- 2) Public source tree -> Portable_Release (git working copy)
 if not exist "Portable_Release\.git" git init -b main Portable_Release >nul
-for %%f in (README.md CHANGELOG.md TESTER_GUIDE.md LICENSE .gitignore) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
+for %%f in (README.md CHANGELOG.md TESTER_GUIDE.md LICENSE .gitignore .gitlab-ci.yml) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 for %%f in (app_ui.py autotuner.py smart_engine.py stress_pack.py preflight.py make_version_info.py) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 for %%f in (i18n.py i18n_de.py i18n_es.py i18n_fr.py i18n_pt.py i18n_uk.py i18n_zh.py i18n_ja.py i18n_hi.py i18n_ar.py) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 for %%f in (zen5_smu_bridge.cpp zen5_stress.cpp zen5_smu_bridge.rc zen5_stress.rc zen5_engines.manifest) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
@@ -67,6 +67,16 @@ cd Portable_Release
 git rm -q --cached *.exe 2>nul
 del /q *.exe 2>nul
 git remote get-url gitlab >nul 2>&1 || git remote add gitlab %REPO%.git
+rem after a history cleanup on GitLab (same files, new commit IDs): adopt GitLab's history - files stay as they are, no force-push
+git fetch -q gitlab --tags --force >nul 2>&1
+git merge-base --is-ancestor gitlab/main HEAD >nul 2>&1
+if errorlevel 1 (
+  git diff --quiet HEAD gitlab/main -- >nul 2>&1
+  if not errorlevel 1 (
+    echo GitLab-Historie wurde bereinigt - der lokale Stand wird angepasst ^(deine Dateien bleiben unveraendert^).
+    git reset -q --mixed gitlab/main
+  )
+)
 rem privacy guard: internal notes, AI-assistant context, editor settings and private config never go public (they stay on this PC)
 git rm -r -q --cached --ignore-unmatch -- "*_llm_kontextdatei*" "*CLAUDE.md" "*AGENTS.md" "*GEMINI.md" ".cursorrules" ".vscode" ".idea" "*.local.*" ".env" >nul 2>&1
 git add -A

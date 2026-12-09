@@ -4,12 +4,14 @@ BIOS snapshot backup/restore, AM5 BIOS manual exporter, and Windows logon/resume
 import atexit
 import ctypes
 import datetime
+import glob
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
+import zipfile
 
 import smart_engine
 import stress_pack
@@ -26,7 +28,7 @@ APPLY_PS1 = os.path.join(WORK_DIR, "apply_sweetspot.ps1")
 APPLY_BAT = os.path.join(WORK_DIR, "apply_sweetspot.bat")
 TASK_NAME = "SpawnItems_Ryzen9000_SweetSpot_Apply"
 REPORT_FILE = os.path.join(WORK_DIR, "zen5_tuning_report.json")
-APP_VERSION = "1.1.3-alpha"
+APP_VERSION = "1.1.4-alpha"
 
 
 class KeepAwake:
@@ -176,11 +178,11 @@ def write_bios_manual_file(res, out_path=BIOS_EXPORT_FILE):
     fmax = float(res.get("fmax_mhz") or 5750)
 
     lines = [
-        f"====================================================================",
+        "====================================================================",
         f"  {cpu_name} – Verified Sweet-Spot BIOS Values (SpawnItems)",
         f"  Generated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}",
         f"  Preset: {res.get('preset', 'balanced')} | Goal: {res.get('goal', 'balanced')}",
-        f"====================================================================",
+        "====================================================================",
         "",
         "1) PBO Power Limits (Manual):",
         f"   PPT Limit : {lim['ppt_w']} W  ({int(lim['ppt_w']) * 1000} mW)",
@@ -418,6 +420,221 @@ def has_autostart():
 
 
 # ---------------------------------------------------------------------------
+# Auto-resume after a hard lock (v1.1.4): one logon task re-opens the app with --resume while a tuning
+# run is active. The app then shows a 30 s countdown with a Cancel button before it continues.
+# ---------------------------------------------------------------------------
+RESUME_TASK_NAME = "SpawnItems_Ryzen9000_SweetSpot_Resume"
+RESUME_REQUEST = os.path.join(WORK_DIR, "resume_request.json")
+RESUME_REQUEST_MAX_AGE_H = 48
+
+
+def save_resume_request(settings):
+    data = {"ts": datetime.datetime.now().isoformat(), "app_version": APP_VERSION, "settings": dict(settings)}
+    try:
+        smart_engine.atomic_write_json(RESUME_REQUEST, data)
+        return True
+    except OSError:
+        return False
+
+
+def load_resume_request():
+    """The settings of an interrupted run, or None (missing, other app version or older than 48 h)."""
+    try:
+        d = smart_engine.read_json(RESUME_REQUEST)
+        age_h = (datetime.datetime.now() - datetime.datetime.fromisoformat(d["ts"])).total_seconds() / 3600.0
+        if d.get("app_version") == APP_VERSION and 0 <= age_h <= RESUME_REQUEST_MAX_AGE_H and isinstance(d.get("settings"), dict):
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def _self_launch():
+    """(command, arguments) that re-open this app in resume mode."""
+    if getattr(sys, "frozen", False):
+        return sys.executable, "--resume"
+    return sys.executable, f'"{os.path.join(WORK_DIR, "app_ui.py")}" --resume'
+
+
+def resume_task_xml():
+    from xml.sax.saxutils import escape
+    cmd, args = _self_launch()
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><Delay>PT20S</Delay></LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{escape(cmd)}</Command>
+      <Arguments>{escape(args)}</Arguments>
+      <WorkingDirectory>{escape(WORK_DIR)}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>"""
+
+
+# ---------------------------------------------------------------------------
+# Log archive, run-end marker, crash consistency and report export (v1.1.4)
+# Every start used to overwrite tuner_debug.log, so after a freeze the log of the interrupted part was lost
+# unless the user copied it by hand (PDX-Enigma had to send tuner_debug (28..35).log).
+# ---------------------------------------------------------------------------
+LOG_DIR = os.path.join(WORK_DIR, "logs")
+RUN_END_TAG = "=== RUN END:"
+
+
+def rotate_log():
+    """Moves the previous tuner_debug.log into logs/ (never deletes anything)."""
+    try:
+        if os.path.isfile(LOG_FILE) and os.path.getsize(LOG_FILE) > 0:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            ts = datetime.datetime.fromtimestamp(os.path.getmtime(LOG_FILE)).strftime("%Y%m%d_%H%M%S")
+            dst = os.path.join(LOG_DIR, f"tuner_debug_{ts}.log")
+            n = 2
+            while os.path.exists(dst):
+                dst = os.path.join(LOG_DIR, f"tuner_debug_{ts}_{n}.log")
+                n += 1
+            os.replace(LOG_FILE, dst)
+            return dst
+    except OSError:
+        pass
+    return None
+
+
+def log_run_end(status):
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"{RUN_END_TAG} {status} ({datetime.datetime.now().isoformat(timespec='seconds')}) ===\n")
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError:
+        pass
+
+
+def _tuning_logs():
+    """Tuning logs written by this app version, oldest first (archive + current)."""
+    files = sorted(glob.glob(os.path.join(LOG_DIR, "tuner_debug_*.log")), key=os.path.getmtime)
+    if os.path.isfile(LOG_FILE):
+        files.append(LOG_FILE)
+    out = []
+    for f in files:
+        try:
+            with open(f, encoding="utf-8", errors="ignore") as fh:
+                head = fh.readline()
+        except OSError:
+            continue
+        if f"v{APP_VERSION}" in head and "Sweet-Spot Tuner" in head:
+            out.append(f)
+    return out
+
+
+def crash_consistency(since_iso=None):
+    """Compares logs that ended without a RUN END line (= interrupted) with the Crash Guard's memory.
+    Returns a dict; 'ok' is False when the guard knows fewer locks than there are interrupted logs."""
+    interrupted = 0
+    logs = []
+    for f in _tuning_logs():
+        if since_iso:
+            try:
+                if datetime.datetime.fromtimestamp(os.path.getmtime(f)) < datetime.datetime.fromisoformat(since_iso):
+                    continue
+            except (OSError, ValueError):
+                pass
+        try:
+            with open(f, encoding="utf-8", errors="ignore") as fh:
+                txt = fh.read()
+        except OSError:
+            continue
+        logs.append(f)
+        if f != LOG_FILE and RUN_END_TAG not in txt:
+            interrupted += 1
+    prof = smart_engine.load_profile(WORK_DIR)
+    crashes = [c for c in (prof.get("crashes") or []) if isinstance(c, dict)]
+    if since_iso:
+        crashes = [c for c in crashes if str(c.get("ts", "")) >= since_iso]
+    other = int(prof.get("interruptions", 0) or 0)
+    return {"logs": len(logs), "interrupted_logs": interrupted, "guard_locks": len(crashes),
+            "other_interruptions": other, "ok": len(crashes) + other >= interrupted}
+
+
+def export_report(dest_zip):
+    """Bundles everything a developer needs into one ZIP (logs, report, profile, apply log, summary)."""
+    names = ["zen5_tuning_report.json", "cpu_profile.json", "cpu_inflight.json", "sweetspot_values.json",
+             "apply_log.txt", "quick_check_report.txt", "BIOS_Manuelle_Werte.txt", "tuner_state.json"]
+    cons = crash_consistency()
+    summary = [
+        f"Ryzen 9000 Sweet-Spot Tuner v{APP_VERSION} - run report",
+        f"Created: {datetime.datetime.now().isoformat(timespec='seconds')}",
+        f"Tuning logs (this version): {cons['logs']} | interrupted: {cons['interrupted_logs']} | "
+        f"Crash Guard locks: {cons['guard_locks']} | other interruptions: {cons['other_interruptions']} | "
+        f"consistent: {'yes' if cons['ok'] else 'NO'}",
+    ]
+    with zipfile.ZipFile(dest_zip, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("summary.txt", "\n".join(summary) + "\n")
+        for n in names:
+            pth = os.path.join(WORK_DIR, n)
+            if os.path.isfile(pth):
+                z.write(pth, n)
+        for f in sorted(glob.glob(os.path.join(LOG_DIR, "tuner_debug_*.log")), key=os.path.getmtime)[-60:]:
+            z.write(f, "logs/" + os.path.basename(f))
+        if os.path.isfile(LOG_FILE):
+            z.write(LOG_FILE, "tuner_debug.log")
+    return cons
+
+
+def register_resume_task():
+    if os.name != "nt":
+        return False
+    xml = resume_task_xml()
+    xml_path = os.path.join(WORK_DIR, "_resume_task.xml")
+    try:
+        with open(xml_path, "w", encoding="utf-16") as f:
+            f.write(xml)
+        r = subprocess.run(
+            ["schtasks", "/Create", "/TN", RESUME_TASK_NAME, "/XML", xml_path, "/F"],
+            capture_output=True, text=True, timeout=15, creationflags=CREATE_NO_WINDOW,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+    finally:
+        try:
+            if os.path.exists(xml_path):
+                os.remove(xml_path)
+        except OSError:
+            pass
+
+
+def clear_resume_request():
+    """Called when a run ends in any way (stable, stopped, failed) or the user cancels the auto-resume."""
+    try:
+        if os.path.exists(RESUME_REQUEST):
+            os.remove(RESUME_REQUEST)
+    except OSError:
+        pass
+    if os.name != "nt":
+        return True
+    try:
+        r = subprocess.run(
+            ["schtasks", "/Delete", "/TN", RESUME_TASK_NAME, "/F"],
+            capture_output=True, text=True, timeout=10, creationflags=CREATE_NO_WINDOW,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
 # Hardware Controller (BridgeDaemon + Stress Runners + BIOS Restore)
 # ---------------------------------------------------------------------------
 class AutoTuner:
@@ -604,6 +821,7 @@ class AutoTuner:
 
     # ------------------------------------------------------------------ Public Workflows
     def run_tuning(self):
+        rotate_log()
         try:
             with open(LOG_FILE, "w", encoding="utf-8") as f:
                 f.write(f"=== Ryzen 9000 Sweet-Spot Tuner v{APP_VERSION} ({datetime.datetime.now().isoformat()}) ===\n")

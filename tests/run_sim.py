@@ -31,6 +31,14 @@ import smart_engine  # noqa: E402
 # PDX-Enigma's real 9950X (zen5_probe_report.json): CPPC ranks + his hand-set BIOS CO (known-stable values)
 REAL_CPPC = [11, 14, 14, 10, 13, 12, 8, 9, 2, 5, 4, 0, 3, 7, 1, 6]
 REAL_BIOS_CO = [-15, -12, -12, -15, -12, -12, -15, -15, -32, -30, -30, -32, -32, -30, -32, -30]
+# CCD0 edges as measured on the same CPU by v1.1.3 (logs 28-35, 2026-12-08): deep-verified passes, clean
+# fails and hard locks bracket each core. CCD1 was never reached -> random around the BIOS values.
+PDX_CCD0_EDGES = [-24, -21, -21, -43, -47, -22, -50, -46]
+
+# Field hang model (v1.1.4): on PDX-Enigma's 9950X a core usually hard-locked on the FIRST unstable value it
+# met (8 hard locks vs. 5 clean y-cruncher catches on 7 cores, locks 0-4 points past the edge). The old
+# model (no lock before 4 points past the edge) predicted 2.6 locks per run and was far too optimistic.
+FIELD_HANG_K = 0.004   # gives ~13 locks + ~9 clean catches per v1.1.3 run (field: 8 + 5 on 7 cores)
 
 
 class VClock:
@@ -76,14 +84,39 @@ class SimHW:
         self.crash_snapshot = None        # cpu_profile.json exactly as it was on disk at the crash moment
         self.stress_seconds = 0.0
         self.hang_enabled = False
+        self.hang_model = "legacy"
+        self.tests = []          # (instance, core, co, failed) of every single-core test
+        self.instance = 0
+        self.clean_fails = 0
 
     def _hang_prob(self, core, mode, seconds):
         """Far below the edge, Zen cores tend to HANG (hard lock, no catchable bit error)."""
         depth = self.edges[core] - self.co[core]
-        if not self.hang_enabled or depth < 4:
+        if not self.hang_enabled:
+            return 0.0
+        if self.hang_model == "field":
+            if depth < 1:
+                return 0.0
+            rate = FIELD_HANG_K * depth ** 2 * self.MODE_SENS.get(mode, 1.0)
+            return 1.0 - math.exp(-rate * seconds)
+        if depth < 4:
             return 0.0
         rate = 0.004 * (depth - 3) ** 2 * self.MODE_SENS.get(mode, 1.0)
         return 1.0 - math.exp(-rate * seconds)
+
+    def _disk_snapshot(self):
+        """Profile, crash marker and the last two profile versions exactly as on disk at the hard lock
+        (Python 'finally' blocks still run after SimCrash, real hardware would not)."""
+        out = []
+        for name in ("cpu_profile.json", "cpu_inflight.json"):
+            pth = os.path.join(self.work_dir, name)
+            data = None
+            if os.path.isfile(pth):
+                with open(pth, encoding="utf-8") as f:
+                    data = f.read()
+            out.append(data)
+        out.append(list(_PROFILE_HISTORY))
+        return out
 
     # --- interface -------------------------------------------------------------------------------------
     def is_aborted(self):
@@ -133,24 +166,21 @@ class SimHW:
         allcore_factor = 0.3 if len(cores) > 2 else 1.0
         for c in cores:
             if self.rng.random() < self._hang_prob(c, mode, seconds) * allcore_factor:
-                pth = os.path.join(self.work_dir, "cpu_profile.json")
-                snap = None
-                if os.path.isfile(pth):
-                    with open(pth, encoding="utf-8") as f:
-                        snap = f.read()
-                raise SimCrash(snap)
+                raise SimCrash(*self._disk_snapshot())
             if self.crash_at and self.crash_at == (c, self.co[c]):
-                pth = os.path.join(self.work_dir, "cpu_profile.json")
-                self.crash_snapshot = None
-                if os.path.isfile(pth):
-                    with open(pth, encoding="utf-8") as f:
-                        self.crash_snapshot = f.read()
-                raise SimCrash(self.crash_snapshot)
+                snap = self._disk_snapshot()
+                self.crash_snapshot = snap[0]
+                raise SimCrash(*snap)
             if self.rng.random() < self._fail_prob(c, mode, seconds) * allcore_factor:
+                if len(cores) == 1:
+                    self.tests.append((self.instance, c, self.co[c], True))
+                    self.clean_fails += 1
                 if self.rng.random() < 0.3:
                     self.pending_whea.append({"ts": self.clock.time() - 0.1, "core": c, "summary": f"WHEA ID 18 Core {c}"})
                     return {"ok": True, "cycles": 100, "gops": 50.0}
                 return {"ok": False, "failed_stage": f"{mode}_mismatch", "failed_logical": c * self.smt_stride}
+        if len(cores) == 1:
+            self.tests.append((self.instance, cores[0], self.co[cores[0]], False))
         return None
 
     def run_stress(self, mode="full", core=0, seconds=10.0, smt=False, threads=None, sample_cb=None):
@@ -185,9 +215,37 @@ def random_edges(rng):
     return [min(-5, v - rng.randint(0, 6)) for v in REAL_BIOS_CO]
 
 
-def run_one(preset, seed, verbose=False, crash_at=None, work_dir=None, hangs=False, legacy=False):
+def pdx_edges(rng):
+    return list(PDX_CCD0_EDGES) + [max(-50, v - rng.randint(0, 10)) for v in REAL_BIOS_CO[8:]]
+
+
+VERSIONS = ("v1.1.0", "v1.1.3", "v1.1.4")
+
+# NTFS lost-rename model: in the field 1 of 7 attributable hard locks lost the last cpu_profile.json update
+# (log 29). The sim keeps the previous profile content and, with this probability, restores it after a lock.
+LOST_RENAME_P = 1.0 / 7.0
+_PROFILE_HISTORY = []
+_real_atomic_write = smart_engine.atomic_write_json
+
+
+def _recording_atomic_write(path, obj):
+    _real_atomic_write(path, obj)
+    if path.endswith("cpu_profile.json"):
+        with open(path, encoding="utf-8") as f:
+            _PROFILE_HISTORY.append(f.read())
+        del _PROFILE_HISTORY[:-2]
+
+
+smart_engine.atomic_write_json = _recording_atomic_write
+
+
+def run_one(preset, seed, verbose=False, crash_at=None, work_dir=None, hangs=False, legacy=False,
+            version="v1.1.4", hang_model="legacy", edges=None):
+    if legacy:
+        version = "v1.1.0"
+    _PROFILE_HISTORY.clear()
     rng = random.Random(seed)
-    edges = random_edges(rng)
+    edges = list(edges) if edges else (pdx_edges(rng) if hang_model == "field" else random_edges(rng))
     clock = VClock()
     smart_engine.time.time = clock.time
     smart_engine.time.sleep = clock.sleep
@@ -195,15 +253,25 @@ def run_one(preset, seed, verbose=False, crash_at=None, work_dir=None, hangs=Fal
     work_dir = work_dir or tempfile.mkdtemp(prefix="zen5sim_")
     hw = SimHW(edges, clock, rng, crash_at=crash_at, work_dir=work_dir)
     hw.hang_enabled = hangs
-    saved = (smart_engine.SmartEngine.__dict__["_probe_step"], smart_engine.SmartEngine.DEEP_BACKOFF, dict(SimHW.MODE_SENS))
-    if legacy:  # v1.1.0 behaviour: -8 probe steps, +2 deep back-off, near-idle quick/full modes
-        smart_engine.SmartEngine._probe_step = staticmethod(lambda cur: 8)
-        smart_engine.SmartEngine.DEEP_BACKOFF = 2
+    hw.hang_model = hang_model
+    E = smart_engine.SmartEngine
+    saved = (E.__dict__["_probe_step"], E.DEEP_BACKOFF, dict(SimHW.MODE_SENS), E.LONG_PROBE, E.BACKOFF_BISECT,
+             E.__dict__["_store_search"], smart_engine.durable_overwrite_json)
+    if version != "v1.1.4":  # v1.1.3 behaviour: short probes everywhere, fixed +5 fast back-off, no search resume,
+        E.LONG_PROBE = False  # crash marker only inside cpu_profile.json
+        E.BACKOFF_BISECT = False
+        E._store_search = lambda self, c, bp, fb: None
+        smart_engine.durable_overwrite_json = lambda path, obj, size=512: None
+    if version == "v1.1.0":  # v1.1.0 behaviour: -8 probe steps, +2 deep back-off, near-idle quick/full modes
+        E._probe_step = staticmethod(lambda cur: 8)
+        E.DEEP_BACKOFF = 2
         SimHW.MODE_SENS = dict(SimHW.MODE_SENS, quick=0.15, full=0.15)
     try:
         start = clock.time()
         n_hangs = 0
+        n_lost = 0
         while True:
+            hw.instance += 1
             eng = smart_engine.SmartEngine(
                 hw=hw, work_dir=work_dir, preset=preset, goal="balanced",
                 bios_co=list(REAL_BIOS_CO), bios_limits=(260, 165, 230), fmax_mhz=5950.0,
@@ -216,8 +284,19 @@ def run_one(preset, seed, verbose=False, crash_at=None, work_dir=None, hangs=Fal
                 if not hangs:
                     raise
                 n_hangs += 1
+                disk = crash.args[0] or "{}"
+                hist = crash.args[2] if len(crash.args) > 2 else []
+                if hang_model == "field" and len(hist) == 2 and rng.random() < LOST_RENAME_P:
+                    disk = hist[0]                  # last rename never reached the disk
+                    n_lost += 1
                 with open(os.path.join(work_dir, "cpu_profile.json"), "w", encoding="utf-8") as f:
-                    f.write(crash.args[0] or "{}")  # disk state at the hard lock
+                    f.write(disk)                   # disk state at the hard lock
+                mpath = os.path.join(work_dir, "cpu_inflight.json")
+                if len(crash.args) > 1 and crash.args[1] is not None:
+                    with open(mpath, "w", encoding="utf-8") as f:
+                        f.write(crash.args[1])
+                elif os.path.isfile(mpath):
+                    os.remove(mpath)
                 hw.co = list(REAL_BIOS_CO)          # reboot -> BIOS values active
                 clock.sleep(180)                    # reboot + user restarts the app
                 if n_hangs > 25:
@@ -225,13 +304,107 @@ def run_one(preset, seed, verbose=False, crash_at=None, work_dir=None, hangs=Fal
                     break
         res["_virtual_min"] = (clock.time() - start) / 60.0
         res["_hangs"] = n_hangs
+        res["_lost_renames"] = n_lost
         res["_edges"] = edges
         res["_logs"] = hw.logs
+        res["_clean_fails"] = hw.clean_fails
+        res["_repeat_walls"] = repeat_walls(hw.tests)
         return res
     finally:
-        smart_engine.SmartEngine._probe_step, smart_engine.SmartEngine.DEEP_BACKOFF, SimHW.MODE_SENS = saved
+        (E._probe_step, E.DEEP_BACKOFF, SimHW.MODE_SENS, E.LONG_PROBE, E.BACKOFF_BISECT,
+         E._store_search, smart_engine.durable_overwrite_json) = saved
         if own_dir:
             shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def repeat_walls(tests):
+    """Counts tests that, after a hard reboot, ran a core at or beyond a value that already FAILED cleanly
+    in an earlier app start (PDX log 30: C2 re-probed -26 after the WALL at -26 in log 29 -> hard lock)."""
+    known = {}
+    n = 0
+    for inst, c, co, failed in tests:
+        prev = known.get(c)
+        if prev and prev[0] < inst and co <= prev[1]:
+            n += 1
+        if failed and (prev is None or co > prev[1]):
+            known[c] = (inst, co)
+    return n
+
+
+def hang_table(seeds, hang_model, base_seed):
+    """Average hard locks / clean catches / repeated walls per Standard run for all three search versions."""
+    out = {}
+    for ver in VERSIONS:
+        hangs, cleans, reps, unsafe, mins = [], [], 0, 0, []
+        for seed in range(seeds):
+            res = run_one("balanced", base_seed + seed, hangs=True, version=ver, hang_model=hang_model)
+            hangs.append(res.get("_hangs", 0))
+            cleans.append(res.get("_clean_fails", 0))
+            reps += res.get("_repeat_walls", 0)
+            mins.append(res.get("_virtual_min", 0.0))
+            if res.get("ok") and res.get("stable"):
+                unsafe += sum(1 for v, e in zip(res["co"], res["_edges"]) if v < e)
+        out[ver] = (statistics.mean(hangs), max(hangs), statistics.mean(cleans), reps, unsafe, statistics.mean(mins))
+        print(f"  {ver}: avg {out[ver][0]:5.2f} hard locks/run (max {out[ver][1]:2d}), clean catches {out[ver][2]:5.2f}, "
+              f"repeated walls after reboot {reps}, unsafe cores {unsafe}, runtime incl. reboots {out[ver][5]:6.1f} min")
+    return out
+
+
+def lost_rename_check():
+    """v1.1.4: a hard lock right after the in-flight write whose cpu_profile.json rename never reached the disk
+    (log 29) must still be learned from cpu_inflight.json."""
+    tmp = tempfile.mkdtemp(prefix="zen5rename_")
+    try:
+        clock = VClock()
+        smart_engine.time.time = clock.time
+        smart_engine.time.sleep = clock.sleep
+        hw = SimHW(random_edges(random.Random(3)), clock, random.Random(3), work_dir=tmp)
+        kw = dict(hw=hw, work_dir=tmp, preset="balanced", goal="balanced", bios_co=list(REAL_BIOS_CO),
+                  bios_limits=(260, 165, 230), fmax_mhz=5950.0)
+        eng = smart_engine.SmartEngine(**kw)
+        eng._save_profile(in_flight=None)
+        with open(eng.profile_path, encoding="utf-8") as f:
+            before = f.read()                                   # profile on disk BEFORE the marker write
+        eng._save_profile(in_flight={"core": 2, "co": -25, "mode": "quick", "bp": -24, "fb": -26})
+        with open(eng.profile_path, "w", encoding="utf-8") as f:
+            f.write(before)                                     # simulate: os.replace() lost by the hard reset
+        prof = smart_engine.SmartEngine(**kw).profile
+        ceil = prof["core_ceilings"][2]
+        n = len(prof.get("crashes") or [])
+        ok = ceil == -20 and n == 1
+        print(f"crash-guard (lost rename): crashes {n}, learned ceiling C2 = {ceil} -> {'OK' if ok else 'FAIL'}")
+        return ok
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def backoff_refine_check():
+    """v1.1.4 replay of PDX C1 (log 29): quick probes pass to -24, deep verify at -24 crashes instantly
+    (0xC0000005), real edge -21. v1.1.3 stopped at -19; v1.1.4 must refine to -20 without ever testing -23."""
+    tmp = tempfile.mkdtemp(prefix="zen5refine_")
+    try:
+        clock = VClock()
+        smart_engine.time.time = clock.time
+        smart_engine.time.sleep = clock.sleep
+        hw = SimHW(random_edges(random.Random(1)), clock, random.Random(1), work_dir=tmp)
+        eng = smart_engine.SmartEngine(hw=hw, work_dir=tmp, preset="balanced", goal="balanced",
+                                       bios_co=list(REAL_BIOS_CO), bios_limits=(260, 165, 230), fmax_mhz=5950.0)
+        seen = []
+
+        def fake(core_id, co_val, mode="quick", deep_edge=False, **kw):
+            seen.append((co_val, deep_edge))
+            if deep_edge:
+                return {"ok": True} if co_val >= -21 else {"ok": False, "fast_fail": True, "reason": "exited 3221225477"}
+            return {"ok": True, "eff_mhz": 5700.0} if co_val >= -24 else {"ok": False, "reason": "exited 3221225477"}
+
+        eng._test_core_step = fake
+        edge, _kind = eng._find_core_wall(1, start_guess=-10, deep_verify=True)
+        deep = [v for v, d in seen if d]
+        ok = edge == -20 and -23 not in deep
+        print(f"edge refine (C1 replay): deep tests {deep} -> edge {edge} -> {'OK' if ok else 'FAIL'}")
+        return ok
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main():
@@ -243,7 +416,7 @@ def main():
     failures = 0
     print(f"SmartEngine {smart_engine.ENGINE_VERSION} offline simulation - {args.seeds} silicon samples per preset\n")
     try:
-        for preset in ("aggressive", "balanced", "rock_solid"):
+        for preset in ("aggressive", "balanced", "rock_solid", "safe"):
             unsafe = 0
             headroom = []
             minutes = []
@@ -275,28 +448,28 @@ def main():
                 failures += 1
                 print("  FAIL: UI runtime estimate off by more than 35 %")
 
-        # Hard-lock comparison: v1.1.0 search behaviour vs. v1.1.1 (Standard preset)
-        print("\nHard locks per tuning run (Standard, hang model on: >=4 steps below the edge can freeze):")
-        for legacy in (True, False):
-            hang_counts, unsafe_h = [], 0
-            for seed in range(args.seeds):
-                res = run_one("balanced", 5000 + seed, hangs=True, legacy=legacy)
-                hang_counts.append(res.get("_hangs", 0))
-                if res.get("ok") and res.get("stable"):
-                    unsafe_h += sum(1 for v, e in zip(res["co"], res["_edges"]) if v < e)
-            label = "v1.1.0 (old)" if legacy else "v1.1.3 (new)"
-            print(f"  {label}: avg {statistics.mean(hang_counts):.2f} hard locks/run, max {max(hang_counts)}, "
-                  f"runs with >=1 lock {sum(1 for h in hang_counts if h)}/{len(hang_counts)}, unsafe cores {unsafe_h}")
-            if not legacy:
-                new_avg = statistics.mean(hang_counts)
-                if unsafe_h:
-                    failures += 1
-                    print("  FAIL: unsafe cores in hang scenario")
-            else:
-                old_avg = statistics.mean(hang_counts)
-        if new_avg > old_avg:
+        # Hard-lock comparison of the three search versions (Standard preset) under both hang models.
+        print("\nHard locks per tuning run (Standard), legacy hang model (>= 4 points below the edge can freeze):")
+        leg = hang_table(args.seeds, "legacy", 5000)
+        print("\nHard locks per tuning run (Standard), FIELD hang model (PDX-Enigma 9950X, logs 28-35):")
+        fld = hang_table(args.seeds, "field", 6000)
+        for name, tab in (("legacy", leg), ("field", fld)):
+            if tab["v1.1.4"][4]:
+                failures += 1
+                print(f"  FAIL: unsafe cores in {name} hang scenario")
+            if tab["v1.1.4"][3]:
+                failures += 1
+                print(f"  FAIL: v1.1.4 repeated an already failed CO after a reboot ({name})")
+        if fld["v1.1.4"][0] > fld["v1.1.3"][0]:
             failures += 1
-            print("  FAIL: new search causes more hard locks than the old one")
+            print("  FAIL: v1.1.4 causes more hard locks than v1.1.3 in the field model")
+        if leg["v1.1.4"][0] > leg["v1.1.0"][0]:
+            failures += 1
+            print("  FAIL: v1.1.4 causes more hard locks than v1.1.0 in the legacy model")
+        if not lost_rename_check():
+            failures += 1
+        if not backoff_refine_check():
+            failures += 1
 
         # Crash-guard: hard reboot while testing core 1 at -15 must be learned on the next start
         tmp = tempfile.mkdtemp(prefix="zen5crash_")

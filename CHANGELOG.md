@@ -1,5 +1,46 @@
 # Changelog – Ryzen 9000 Sweet-Spot Tuner
 
+## v1.1.4-alpha (2026-12-09) – Feld-Forensik v1.1.3 (Logs 28–35, 9950X): Crash Guard, Resume, feinere Probe
+
+**Befund aus dem v1.1.3-Lauf von PDX-Enigma (9950X, PBO +200 MHz / 5950 MHz, 2026-12-08 17:56–19:19):**
+* `Quick_Check.bat` 100 % grün (`zen5_stress 2.2.0`, `165,7 / 165,2 GOPS`, Bridge `1.1.1`, `co_readback_ok`).
+* Alle 8 Logs enden mitten im Test: **8 Hard-Locks in 1 h 23 min**, nur **7 von 16 Kernen** fertig (CCD1 nie erreicht). Crash Guard zählte nur 7 davon.
+* Ergebnis CCD0 (Kante → Safe-CO): `C1 -19/-16`, `C2 -20/-17`, `C4 -45/-42`, `C5 -20/-17`, `C0 -24/-21`, `C3 -41/-38`, `C6 -50/-48`, C7 offen (WALL `-49`, FAIL `-48`, Hard-Lock bei `-47`).
+* **Die Annahme von v1.1.3 hielt nicht:** Die 12-s-`y-cruncher`-Probe fing Wände nur 5-mal sauber ab, 8-mal fror der Kern beim ersten instabilen Wert hart ein (teils 0–4 Punkte hinter der Kante). Die Simulation hatte Ø 2,6 Hard-Locks pro Lauf vorhergesagt.
+* **3 Code-Ursachen nachgewiesen:**
+  1. **Crash Guard verlor einen Absturz (Log 29, C2 @ -25):** Der `in_flight`-Marker wurde über `atomic_write_json` (tmp-Datei + `os.replace`) geschrieben. Die Datei war gefsynct, das Umbenennen nicht. Wahrscheinlich lag die Umbenennung beim Hard-Reset noch im NTFS-Cache.
+  2. **Resume vergaß WALL/Bisect-Ergebnisse:** `resume["edges"]` wurde erst nach der kompletten Suche eines Kerns gespeichert. Nach dem verlorenen Absturz probte C2 in Log 30 wieder `-26` (in Log 29 schon WALL) → vermeidbarer Hard-Lock.
+  3. **EDGE-BACKOFF sprang nach sofortigem `y-cruncher`-Absturz fest um +5:** C1 `-24 → -19`, `-20..-23` wurden nie getestet.
+
+### Fixes (`SmartEngine 1.1.4`)
+* **Dauerhafter Crash-Marker `cpu_inflight.json`:** Fester 512-Byte-Inhalt, wird **an Ort und Stelle überschrieben und gefsynct** (keine Umbenennung), bevor der CO die SMU erreicht. `cpu_profile.json` behält die Kopie als Rückfallebene. Auch der UI-Hinweis „Letzter Lauf unterbrochen“ liest den neuen Marker (`load_profile`).
+* **Such-Zwischenstand im Resume:** `resume["search"][Kern] = [letzter PASS, letzter FAIL]` nach jedem Probe-, Bisect-, Confirm- und Deep-Schritt, zusätzlich im Crash-Marker. Nach einem Reboot geht die Suche direkt mit Bisektion weiter (`[RESUME] Cx: search state …`). Werte jenseits der Crash-Guard-Grenze werden verworfen.
+* **Backoff-Verfeinerung (`[EDGE-REFINE]`):** Nach dem +5-Sprung wird zwischen Fehlwert und neuem PASS mit Deep-Tests bisected, **aber nie bei Fehlwert +1** (wahrscheinliche Hänger-Zone). Beispiel C1: `-24` FAIL → `-19` PASS → `-22` → `-20`. Maximal 2 zusätzliche Deep-Tests.
+* **Feinere Probe jenseits der bewiesenen Werte:** Ab `-20` **und** tiefer als die eigene BIOS-CO des Kerns laufen Probe und Bisect mit Schritt **2** (statt 3–5) und `y-cruncher` **20 s** (Safest 30 s, statt 12/15 s). CCD1 mit BIOS `-30` probt bis `-30` weiter schnell.
+* App-Version `1.1.4-alpha`, Engines unverändert (`zen5_stress 2.2.0`, Bridge `1.1.1`).
+
+### Verifikation (nur Cloud/Simulation, kein Zen 5)
+* `tests/run_sim.py` neu kalibriert: **Feld-Hängermodell** nach PDX-Logs (Hänger schon ab 1 Punkt hinter der Kante, CCD0-Kanten aus diesem Lauf, 1/7 verlorene Umbenennungen). Das Modell reproduziert v1.1.3 mit Ø 13,9 Hard-Locks bei 16 Kernen (Feld: 8 bei 7 Kernen).
+* Ergebnis Standard, 30 Siliziumproben: Hard-Locks **v1.1.3 13,9 → v1.1.4 9,9 (−29 %)**, wiederholte Wände nach Reboot **14 → 0**, **0 unsichere Kerne**; Laufzeit inkl. Reboots `212 → 240 min`. Altes Modell: `2,8 → 0,7`.
+* Schrittweite ist der stärkste Hebel (Feldmodell, 40 Proben): Schritt 3 −6 %, Schritt 2 −19 %, Schritt 1 −35 % Hard-Locks bei +50 min. Gewählt: Schritt 2.
+* Neue Prüfungen: verlorene Umbenennung wird über `cpu_inflight.json` gelernt (C2 @ -25 → Grenze -20), C1-Replay der Backoff-Verfeinerung (Deep-Tests `-24, -19, -22, -20` → Kante `-20`, `-23` nie getestet).
+* Alle 3 Presets 0/480 unsicher, UI-Laufzeitschätzung im Toleranzband. `tests/test_stress_pack.py` grün.
+* **Nicht in der Cloud prüfbar:** ob das In-Place-Überschreiben unter Windows/NTFS einen Hard-Reset wirklich übersteht. Das zeigt erst der nächste Tester-Lauf (Guard-Zähler = Anzahl abgebrochener Logs).
+* **Aufräumen + Härten (Stufe 1 des Release-Plans, ohne Verhaltensänderung):**
+  * Neu `tests/test_engine.py` (27 Prüfungen, < 5 s): Crash-Marker, Crash Guard `+5/+8`, verlorene Umbenennung, All-Core-Hänger, Resume-Signatur und 48-h-Alter, Such-Zwischenstand, Kanten-Verfeinerung, Langprobe-Zone. Läuft jetzt in `Build_Windows.bat` vor der Simulation; ein Fehler stoppt den Build.
+  * Tote Stellen entfernt (`_HwStub`, `_last_phase`, `F_TITLE`, `Led.HALO`, `PAWNIO_URL`), 2 f-Strings ohne Platzhalter; pyflakes sauber.
+  * UI-Hinweis nach Absturz nennt jetzt korrekt „mindestens 5 Stufen“ (EN + DE, vorher „3“).
+  * y-cruncher-Log zählt Durchläufe ehrlich: `PASS (5 test runs of BKT/BBP/SFTv4/VT3 …)` statt „5 tests passed“ bei 4 Testnamen.
+* **Stufe 2 (Release-Plan), Teil 1 – Bedienung nach einem Freeze:**
+  * **Auto-Fortsetzen:** Beim Start eines Laufs legt die App eine Login-Aufgabe `SpawnItems_Ryzen9000_SweetSpot_Resume` an (Admin ohne UAC-Abfrage, ohne Zeitlimit) und merkt sich die Einstellungen (`resume_request.json`, 48 h gültig, nur gleiche App-Version). Nach einem Reboot öffnet sich die App selbst, zeigt den letzten Test und zählt **30 s** herunter („Jetzt fortsetzen“ / „Abbrechen“). Am Ende jedes Laufs (stabil, gestoppt, Fehler) werden Aufgabe und Datei entfernt. Ein Freeze braucht weiterhin den Reset-Knopf.
+  * **Log-Archiv:** `tuner_debug.log` wird beim Start nicht mehr überschrieben, sondern nach `logs\tuner_debug_<Zeit>.log` verschoben (nichts wird gelöscht). Jeder Lauf endet mit `=== RUN END: <Status> ===`.
+  * **Guard-Konsistenzcheck:** Der Crash-Marker trägt jetzt auch „Suche läuft“. Hängt der PC zwischen zwei Testschritten, wird das als Unterbrechung gezählt (`[GUARD] N interruption(s) outside a test step`), ohne einen Kern zu beschuldigen. Abgebrochene Logs werden mit Guard-Sperren + Unterbrechungen abgeglichen.
+  * **„Bericht exportieren“** (neben „Log-Datei öffnen“): eine ZIP mit allen Logs, Ergebnis, Profil, Marker, `apply_log.txt`, Quick-Check-Report und `summary.txt` inklusive Konsistenzurteil.
+  * Tests: `tests/test_engine.py` jetzt 49 Prüfungen (Resume-Anfrage, Aufgaben-XML, Unterbrechung, Log-Archiv, Konsistenz, Export). UI-Smoke-Test des Countdown-Dialogs unter Xvfb (Ablauf und Abbrechen) grün. Windows-Aufgabenplanung selbst nur auf Windows prüfbar.
+* **Stufe 2, Teil 2 – Modus „BIOS-sicher“ (neues Preset `safe`, Patriks Wahl „genau bis zur BIOS-CO“):** Keine Kantensuche. Ziel pro Kern = eigene BIOS-CO (begrenzt durch Crash-Guard-Grenzen), validiert mit der Standard-Sequenz, bei Fehlern +1 gelockert – nie tiefer als BIOS. Power-Limits bleiben unverändert (`power_mode = keep`). Steht die BIOS-CO überall auf 0, sagt das Log, dass der Modus nur prüft. Laufzeit ~65 min (UI-Schätzung 85 min). Simulation 0/480 unsicher; Unit-Tests: Endwert = BIOS-CO, keine Probe/Bisect/Deep-Schritte, Limits unberührt, instabiler BIOS-Kern wird gelockert.
+* **Countdown-Dialog im App-Stil:** Logo-Kopf mit Versions-Pille wie der Startbildschirm, Bahnschrift-Titel, Hinweisbox mit gelber LED für den letzten Test, Fortschritts-Pille für die 30 s, runde App-Knöpfe („Jetzt fortsetzen“ primär, „Abbrechen“), Enter/Esc, mittig über dem Hauptfenster.
+* **Grenze der Methode:** Im Feldmodell kostet jeder Kern im Schnitt ~0,6 Hard-Locks, weil die Kantensuche den ersten instabilen Wert treffen muss. Deutlich weniger geht nur mit einer Tiefengrenze oder einem anderen Fehlersignal vor dem Hänger.
+
 ## v1.1.3-alpha (2026-12-08) – Feld-Forensik (28 Logs, 9950X): Hard-Lock-Schleife behoben
 
 **Befund aus 28 echten Feld-Logs (`v1.1.0` + `v1.1.2-alpha`, PDX-Enigma, 9950X, PBO +200 MHz / 5950 MHz, Curve Shaper = Auto):**

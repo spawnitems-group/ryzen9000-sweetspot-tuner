@@ -16,6 +16,9 @@ zen5_probe_report.json
 zen5_probe_report_*.json
 tuner_state.json
 cpu_profile.json
+cpu_inflight.json
+resume_request.json
+logs/
 sweetspot_values.json
 zen5_tuning_report.json
 apply_log.txt

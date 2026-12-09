@@ -20,9 +20,8 @@ import urllib.request
 import zipfile
 
 CREATE_NO_WINDOW = 0x08000000
-UA_HDR = {"User-Agent": "Ryzen9000-SweetSpot-Tuner/1.1.3"}
+UA_HDR = {"User-Agent": "Ryzen9000-SweetSpot-Tuner/1.1.4"}
 
-PAWNIO_URL = "https://pawnio.eu/"
 PAWNIO_API_URL = "https://api.github.com/repos/namazso/PawnIO.Setup/releases/latest"
 PAWNIO_FALLBACK_URL = "https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe"
 PAWNIO_MOD_API_URL = "https://api.github.com/repos/namazso/PawnIO.Modules/releases/latest"
@@ -919,7 +918,8 @@ def run_ycruncher_core(work_dir, core_id, seconds, stop_event=None, tests=("BKT"
             return {"ok": True, "skipped": True, "tool_error": True,
                     "reason": f"y-cruncher reported no finished test on core {core_id} (skipped)"}
         if log_cb:
-            log_cb(f"   [y-cruncher C{core_id}] PASS ({passed} tests passed in {elapsed:.1f}s, 0 errors)")
+            # y-cruncher cycles through the list until the time is up -> more runs than test names (v1.1.4)
+            log_cb(f"   [y-cruncher C{core_id}] PASS ({passed} test runs of {'/'.join(tests)} in {elapsed:.1f}s, 0 errors)")
         return {"ok": True, "engine": "ycruncher", "core": core_id, "passed": passed, "elapsed_s": round(elapsed, 1)}
     finally:
         if out_fh:

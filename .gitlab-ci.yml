@@ -1,0 +1,12 @@
+# GitLab CI for the Ryzen 9000 Sweet-Spot Tuner (alpha): offline engine simulation + unit tests on EVERY push.
+# The Windows exes are still built locally with Build_Windows.bat.
+stages: [test]
+
+unit_tests:
+  stage: test
+  image: python:3.12-slim
+  script:
+    - python -m py_compile *.py
+    - python tests/test_engine.py
+    - python tests/test_stress_pack.py
+    - python tests/run_sim.py --seeds 3
