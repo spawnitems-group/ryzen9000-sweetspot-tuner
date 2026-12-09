@@ -53,7 +53,7 @@ if not exist "%PKG%" (
 
 rem ---- 2) Public source tree -> Portable_Release (git working copy)
 if not exist "Portable_Release\.git" git init -b main Portable_Release >nul
-for %%f in (README.md CHANGELOG.md TESTER_GUIDE.md LICENSE .gitignore zen5_tuner_llm_kontextdatei.md) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
+for %%f in (README.md CHANGELOG.md TESTER_GUIDE.md LICENSE .gitignore) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 for %%f in (app_ui.py autotuner.py smart_engine.py stress_pack.py preflight.py make_version_info.py) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 for %%f in (i18n.py i18n_de.py i18n_es.py i18n_fr.py i18n_pt.py i18n_uk.py i18n_zh.py i18n_ja.py i18n_hi.py i18n_ar.py) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 for %%f in (zen5_smu_bridge.cpp zen5_stress.cpp zen5_smu_bridge.rc zen5_stress.rc zen5_engines.manifest) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
@@ -67,24 +67,18 @@ cd Portable_Release
 git rm -q --cached *.exe 2>nul
 del /q *.exe 2>nul
 git remote get-url gitlab >nul 2>&1 || git remote add gitlab %REPO%.git
+rem privacy guard: internal notes, AI-assistant context, editor settings and private config never go public (they stay on this PC)
+git rm -r -q --cached --ignore-unmatch -- "*_llm_kontextdatei*" "*CLAUDE.md" "*AGENTS.md" "*GEMINI.md" ".cursorrules" ".vscode" ".idea" "*.local.*" ".env" >nul 2>&1
 git add -A
 git commit -q -m "%VER%: see CHANGELOG.md / RELEASE_NOTES_%NOTESVER%.md" 2>nul
 git push gitlab HEAD:main
 if errorlevel 1 (
     echo.
-    echo Hochladen abgelehnt.
-    choice /c JN /m "Inhalt auf GitLab durch deinen lokalen Stand ersetzen"
-    if errorlevel 2 (
-        cd ..
-        exit /b 1
-    )
-    git push --force gitlab HEAD:main
-    if errorlevel 1 (
-        echo Hochladen fehlgeschlagen - siehe Meldung oben.
-        cd ..
-        pause
-        exit /b 1
-    )
+    echo Hochladen abgelehnt: auf GitLab gibt es Commits, die hier fehlen.
+    echo Es wird NICHTS ueberschrieben ^(kein Force-Push^). Bitte pruefen: cd Portable_Release ^& git fetch gitlab ^& git log HEAD..gitlab/main
+    cd ..
+    pause
+    exit /b 1
 )
 cd ..
 

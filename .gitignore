@@ -32,3 +32,14 @@ Portable_Release/
 _backup_*/
 quick_check_report.txt
 TEST_PLAN.md
+
+# never public: internal notes, AI-assistant context, editor settings, private config (privacy guard)
+*_llm_kontextdatei*.md
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+.cursorrules
+.vscode/
+.idea/
+*.local.*
+.env
