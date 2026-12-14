@@ -19,6 +19,8 @@ inline bool pm_layout_compatible(const std::vector<float>& f) {
     if (!pm_in(thm, 80.f, 100.f) || !pm_in(tdie, 15.f, 105.f)) return false;
     if (!pm_in(fmax, 4.0f, 6.5f)) return false;
     if (!pm_in(f[49], 0.5f, 1.6f) && !pm_in(f[19], 0.5f, 1.6f)) return false;   // Vcore
+    if (!pm_in(f[53], 0.6f, 1.45f)) return false;                               // VSoC
+    if (!pm_in(f[71], 800.f, 3000.f)) return false;                             // FCLK (MHz)
     // Per-core temperatures must cluster around Tdie (blocks at 333.. are 16 floats wide).
     int temps_ok = 0;
     for (int c = 0; c < 16; ++c) {

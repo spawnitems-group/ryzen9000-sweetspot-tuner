@@ -4,12 +4,13 @@
 
 Automatic **per-core Curve Optimizer** and **PBO power limits (PPT / TDC / EDC)** for **AMD Ryzen 9000 (Granite Ridge · Zen 5)**, starting with the **Ryzen 9 9950X**. Same philosophy and design system as the RDNA 4 and Ryzen 7 5800X3D Sweet-Spot Tuners: pick a goal and a safety level, click **Start**. Signed **PawnIO** driver only (no WinRing0), Dark/Light UI, 10 UI languages.
 
-> **Status: v1.1.5-alpha.** Hardware access (SMU mailbox, CO read/write, PBO limits, PM table) is verified on a real Ryzen 9 9950X (non-X3D; Gigabyte X670E AORUS PRO X, BIOS F41b). Other Ryzen 9000 models – including the 9950X3D – are refused until verified, one by one. The label "stable" follows only after 3 complete tester runs with a consistent crash guard plus one week of daily use without WHEA errors.
+> **Status: v1.1.6-alpha.** Hardware access (SMU mailbox, CO read/write, PBO limits, PM table) is verified on a real Ryzen 9 9950X (non-X3D; Gigabyte X670E AORUS PRO X, BIOS F41b). Other Ryzen 9000 models – including the 9950X3D – are refused until verified, one by one. The label "stable" follows only after 3 complete tester runs with a consistent crash guard plus one week of daily use without WHEA errors.
 
-### New in v1.1.4 / v1.1.5
-* **BIOS-safe is the default:** no edge search, no extra freeze risk – your own BIOS Curve Optimizer is validated core by core and only relaxed where it fails. The edge search (Safest / Standard / Maximum) is an explicit opt-in with an honest freeze warning.
+### New in v1.1.4 – v1.1.6
+* **Built-in AVX-512 SHA-3 (`sha3_keccak`, engine 2.3) + y-cruncher `N63`:** Native 8-way Zen 5 AVX-512 NIST Keccak-f[1600] (`vprolq`/`vpternlogq`) at peak boost and y-cruncher `N63` (NTT v2 AVX-512 integer) catch subtle Curve Optimizer errors before Prime95 runs.
+* **BIOS-safe is the default:** no edge search, no extra freeze risk – your own BIOS Curve Optimizer is validated core by core and only relaxed where it fails. The edge search (Safest / Standard / Maximum) is an explicit opt-in with an honest freeze warning, plus safer `-50` floor margins (`+4` Standard / `+5` Safest).
 * **Auto-resume after a freeze:** reset, log in – the tuner reopens itself, shows the last test and continues after a 30 s countdown. A crash marker that survives a hard reset makes sure a value that froze is **never tested again**.
-* **BIOS update guard:** tuned values belong to one BIOS/AGESA. After a BIOS update (SMU or PM-table version changed) or a changed BIOS Curve Optimizer the logon task applies **nothing** and the app asks for a re-validation.
+* **BIOS update guard & WHEA 18/19/46 self-healing (verified end-to-end on Windows PowerShell 5.1):** tuned values belong to one BIOS/AGESA. After a BIOS update (SMU or PM-table version changed) or a changed BIOS Curve Optimizer the logon task applies **nothing** and asks for a re-validation; cold-boot PawnIO retries up to 3× automatically.
 * **Newer BIOS versions:** an unverified PM-table version is read in a plausibility-checked compatibility mode (temperatures, power, clocks). Power-limit writes still require a verified layout.
 * **Export report:** one ZIP with every log (logs are archived, never overwritten), the result, crash-guard data and a consistency check.
 * `--test-resume` dry run: tests the logon task + countdown on **any** PC (no Ryzen 9000 needed, nothing is tuned).
@@ -64,7 +65,7 @@ Maximum measures exactly as deep as Standard; it only keeps a smaller margin. Us
 
 ---
 
-## How the tuning works (SmartEngine 1.1.4)
+## How the tuning works (SmartEngine 1.1.5)
 
 | Phase | What happens |
 |---|---|
@@ -72,7 +73,7 @@ Maximum measures exactly as deep as Standard; it only keeps a smaller margin. Us
 | 2 Profiling | Reads AMD CPPC ranks and each core's effective clock at CO 0 (reference for the clock-stretching guard). |
 | 3 Edge search (opt-in) | Per core: start from a safe value (−10), probe with a fast y-cruncher + `zen5_stress` check in steps of −5 / −4 / −3; **past −20 and past the core's own BIOS value only in steps of 2 with 20 s y-cruncher** → 1-step bisection → **deep edge test at the found edge** (C-state transients, AI/AVX-512, y-cruncher, then Prime95). After a fast failure the back-off is refined by bisection, never at failed value +1. Every probe result is saved immediately. A-B-A guard detects silent clock stretching. BIOS-safe skips this phase. |
 | 4 Power | Measures several PPT/TDC/EDC steps and picks the goal's optimum; EDC headroom check with an 8-thread CCD0 gaming load. Skipped automatically if the BIOS's PM-table layout is unverified. |
-| 5 Validation | Every core runs at its **final** value: boost trap → C-state transients → full mix → AI-GEMM → Prime95 SSE → y-cruncher. Any error/WHEA → back off 1 step, the core must then pass **twice in a row** and gets +1 extra margin. Then all-core AVX-512 soak, cross-CCD core hopping and cold-boost transients. |
+| 5 Validation | Every core runs at its **final** value: boost trap → SHA-3 Keccak → C-state transients → full mix → AI-GEMM → y-cruncher (`BKT/BBP/SFTv4/N63/VT3`) → Prime95 SSE. Any error/WHEA → back off 1 step, the core must then pass **twice in a row** and gets +1 extra margin. Then all-core AVX-512 soak, cross-CCD core hopping and cold-boost transients. |
 
 If tuning is stopped, fails or crashes, the exact pre-tuning BIOS values are restored (or are active anyway after a reboot).
 
@@ -82,7 +83,7 @@ If tuning is stopped, fails or crashes, the exact pre-tuning BIOS values are res
 
 ---
 
-## Built-in stress engine `zen5_stress.exe` (engine 2.2)
+## Built-in stress engine `zen5_stress.exe` (engine 2.3)
 
 | Pattern | Purpose |
 |---|---|
@@ -96,17 +97,18 @@ If tuning is stopped, fails or crashes, the exact pre-tuning BIOS values are res
 | `resonance` | AVX-512 on/off bursts at 5–250 Hz |
 | `bigmul_int` | 128-bit carry-chain multiplication at Fmax (BKT-inspired) |
 | `vt3_stream` | 16 MB L2/L3 streaming with AVX-512/AVX2 FMA, cross-lane permutes and readback verify (VT3-inspired) |
+| `sha3_keccak` | **NIST Keccak-f[1600] (8-way AVX-512 `vprolq`/`vpternlogq`)** at peak single-core boost – premier CO error catcher |
 | `quick` / `full` | rotating mixes in 100 ms time slices (~95 % load) – used for the edge search |
 
 **How errors are detected:**
 
 * **Error-preserving kernels:** every FP kernel is a near-identity map (+x then −x) and folds every step's accumulator bits into a 64-bit checksum. One wrong result anywhere changes the final hash.
 * **Cross-core reference:** expected hashes are computed 3× (TMR) on a *different* core (default: the opposite CCD) before the load starts.
-* **Proof (`tests/kernel_check.cpp`):** single-bit fault injection at random steps/bits – every kernel incl. `bigmul_int` and `vt3_stream` detects **100 %**; the v0.2 kernel detected 3.2 %. AVX-512 throughput is 2.5× v0.2 on the test machine.
+* **Proof (`tests/kernel_check.cpp`):** single-bit fault injection at random steps/bits – every kernel incl. `sha3_keccak`, `bigmul_int` and `vt3_stream` detects **100 %**; the v0.2 kernel detected 3.2 %. AVX-512 throughput is 2.5× v0.2 on the test machine.
 
 `gops` in the output is a relative throughput index for A-B comparisons on the same PC, **not** FLOPS.
 
-Optional, strongly recommended (1-click download in the app): **Prime95** (single-core 4–21K SSE small FFT, the classic CoreCycler test) and **y-cruncher** (native Zen 5 binary `24-ZN5 ~ Komari`, BKT/BBP/SFTv4/VT3). Both run **completely hidden** (no window, no tray icon); their live progress appears only in the app's technical log. A tool/config problem is reported as skipped, never as a CPU error. Without them the engine substitutes its own SSE-FFT / AVX-512 patterns for the same time.
+Optional, strongly recommended (1-click download in the app): **Prime95** (single-core 4–21K SSE small FFT, the classic CoreCycler test) and **y-cruncher** (native Zen 5 binary `24-ZN5 ~ Komari`, BKT/BBP/SFTv4/N63/VT3). Both run **completely hidden** (no window, no tray icon); their live progress appears only in the app's technical log. A tool/config problem is reported as skipped, never as a CPU error. Without them the engine substitutes its own SSE-FFT / AVX-512 patterns for the same time.
 
 ---
 

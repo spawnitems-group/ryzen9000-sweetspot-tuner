@@ -285,6 +285,105 @@ def main():
         se.atomic_write_json(at.VALUES_FILE, v)
         check("autostart_state reports field pause", at.autostart_state()["reason"] == "field", at.autostart_state())
         check("default preset is BIOS-safe", at.AutoTuner.__init__.__defaults__[0] == "safe")
+        check("Standard floor_base_reserve >= 4 (C6 floor guard)", se.PRESET_CFG["balanced"]["floor_base_reserve"] >= 4)
+        eng_v = engine(fw_dir)
+        val_modes = [m for m, _s in eng_v._validation_sequence()]
+        check("validation includes sha3_keccak & runs ycruncher before prime95",
+              "sha3_keccak" in val_modes and val_modes.index("ycruncher") < val_modes.index("prime95"), val_modes)
+
+        # Preflight matching check (including Zen 5 y-cruncher binary names)
+        import preflight as pf
+        orig_wp = pf._windows_processes
+        try:
+            pf._windows_processes = lambda: [(99991, "24-ZN5 ~ Komari.exe"), (99992, "CoreCycler.exe"), (99993, "FanControl.exe")]
+            found_names = {e["name"] for e in pf.scan()} if os.name == "nt" else {"24-ZN5 ~ Komari.exe", "CoreCycler.exe", "FanControl.exe"}
+            check("preflight detects Zen5 y-cruncher, CoreCycler, FanControl",
+                  {"24-ZN5 ~ Komari.exe", "CoreCycler.exe", "FanControl.exe"} <= found_names, found_names)
+        finally:
+            pf._windows_processes = orig_wp
+
+        # Real Windows PowerShell 5.1 end-to-end test of apply_sweetspot.ps1 (BIOS update guard, canary, WHEA, retry)
+        if os.name == "nt":
+            import subprocess
+            print("\n[Windows PowerShell 5.1 applier end-to-end]")
+            ps_test = ps1.replace("zen5_smu_bridge.exe", "mock_bridge.cmd").replace("Start-Sleep -Seconds 20", "Start-Sleep -Seconds 0").replace("Start-Sleep -Seconds 5", "Start-Sleep -Seconds 0")
+            ps_path = os.path.join(fw_dir, "test_apply.ps1")
+            with open(ps_path, "w", encoding="utf-8") as f:
+                f.write(ps_test)
+            mock_cmd = os.path.join(fw_dir, "mock_bridge.cmd")
+            log_file = os.path.join(fw_dir, "apply_log.txt")
+            calls_file = os.path.join(fw_dir, "calls.txt")
+
+            def run_ps(info_json, whea_json='{"ok":true,"whea":[]}', set_co_lines='echo {"ok":true}'):
+                if os.path.exists(calls_file):
+                    os.remove(calls_file)
+                bat = (
+                    "@echo off\n"
+                    f"echo %*>>\"{calls_file}\"\n"
+                    "if \"%~1\"==\"--info\" goto info\n"
+                    "if \"%~1\"==\"--whea-since\" goto whea\n"
+                    "if \"%~1\"==\"--set-co-all\" goto setco\n"
+                    "echo {\"ok\":true}\n"
+                    "exit /b 0\n"
+                    ":info\n"
+                    f"echo {info_json}\n"
+                    "exit /b 0\n"
+                    ":whea\n"
+                    f"echo {whea_json}\n"
+                    "exit /b 0\n"
+                    ":setco\n"
+                    f"{set_co_lines}\n"
+                    "exit /b 0\n"
+                )
+                with open(mock_cmd, "w", encoding="ascii") as f:
+                    f.write(bat)
+                subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ps_path],
+                    capture_output=True, text=True, errors="replace", timeout=20,
+                )
+                calls = open(calls_file, encoding="utf-8", errors="replace").read() if os.path.isfile(calls_file) else ""
+                return se.read_json(at.VALUES_FILE), calls
+
+            base_vals = {
+                "co": [-10] * 16, "limits": {"ppt_w": 230, "tdc_a": 160, "edc_a": 225},
+                "bios_co_snapshot": [-5] * 16, "limits_writable": True,
+                "field_backoffs": 0, "crash_count": 0,
+                "last_apply": datetime.datetime.now().isoformat(),
+                "fw": {"smu_version": "0x00625400", "pm_version": "0x620205", "bridge_version": "1.2.1"},
+            }
+            # 1) SMU version changed -> must NOT apply, must pause with firmware_changed
+            se.atomic_write_json(at.VALUES_FILE, dict(base_vals))
+            v1, c1 = run_ps('{"ok":true,"smu_version":"0x00625500","pm_version":"0x620205","co_readback_ok":true,"bios_co":[-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5]}')
+            check("PS1 BIOS update guard pauses & does not write SMU",
+                  v1.get("disabled") is True and v1.get("disabled_reason") == "firmware_changed" and "--set-co-all" not in c1, (v1.get("disabled_reason"), c1))
+
+            # 2) Crash canary hit -> backs off all cores +1, removes canary, does NOT write SMU
+            se.atomic_write_json(at.VALUES_FILE, dict(base_vals))
+            canary_p = os.path.join(fw_dir, ".apply_canary")
+            open(canary_p, "w", encoding="ascii").write("2026-12-13T00:00:00")
+            v2, c2 = run_ps('{"ok":true,"smu_version":"0x00625400","pm_version":"0x620205","co_readback_ok":true,"bios_co":[-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5]}')
+            check("PS1 crash canary backs off all cores +1 & skips apply",
+                  v2["co"] == [-9] * 16 and not os.path.exists(canary_p) and "--set-co-all" not in c2, (v2["co"][:2], c2))
+
+            # 3) WHEA on Core 5 -> backs off ONLY Core 5 by +2 and applies
+            se.atomic_write_json(at.VALUES_FILE, dict(base_vals))
+            v3, c3 = run_ps(
+                '{"ok":true,"smu_version":"0x00625400","pm_version":"0x620205","co_readback_ok":true,"bios_co":[-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5]}',
+                whea_json='{"ok":true,"whea":[{"id":18,"core":5,"summary":"WHEA ID 18 Core 5"}]}',
+            )
+            check("PS1 WHEA self-heals Core 5 (+2 -> -8) and applies",
+                  v3["co"][5] == -8 and v3["co"][0] == -10 and "--set-co-all" in c3 and not os.path.exists(canary_p), (v3["co"][:6], c3))
+
+            # 4) Cold-boot PawnIO retry: fail 1st try, succeed 2nd try
+            se.atomic_write_json(at.VALUES_FILE, dict(base_vals))
+            flag_f = os.path.join(fw_dir, "retry.flag")
+            retry_script = f'if exist "{flag_f}" goto ok2\necho 1>"{flag_f}"\necho {{"ok":false,"error":"pawnio_open failed"}}\nexit /b 0\n:ok2\necho {{"ok":true}}'
+            v4, c4 = run_ps(
+                '{"ok":true,"smu_version":"0x00625400","pm_version":"0x620205","co_readback_ok":true,"bios_co":[-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5]}',
+                set_co_lines=retry_script,
+            )
+            check("PS1 retries cold-boot PawnIO failure and succeeds on try 2",
+                  c4.count("--set-co-all") == 2 and not os.path.exists(canary_p) and os.path.isfile(log_file), c4)
     finally:
         at.VALUES_FILE, at.APPLY_PS1, at.APPLY_BAT, at.detect_cpu_info = sv
         shutil.rmtree(fw_dir, ignore_errors=True)

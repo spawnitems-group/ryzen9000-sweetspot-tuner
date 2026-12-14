@@ -45,7 +45,7 @@ CO_FLOOR_HARD = -50
 CO_CEIL_HARD = 0
 STOCK_LIMITS = CPU_PROFILES[DEFAULT_MODEL]["stock_limits"]
 
-ENGINE_VERSION = "1.1.4"
+ENGINE_VERSION = "1.1.5"
 
 # ------------------------------------------------------------------------------------------------------
 # Presets. Durations are seconds. Design (v1.1.0, see CHANGELOG.md):
@@ -62,13 +62,13 @@ PRESET_CFG = {
         "label": "Safest",
         "reserve": 3,               # steps added to each measured edge (+1 more on the 2 highest-boost cores per CCD)
         "top_boost_extra": 1,
-        "floor_base_reserve": 4,
+        "floor_base_reserve": 5,
         "floor_cppc_spread": 3,
         "probe_s": 14, "bisect_s": 16, "probe_yc_s": 15, "bisect_yc_s": 20, "long_yc_s": 30, "confirm_s": 45, "confirm_floor_s": 30, "stretch_s": 2.5,
         "edge_ext_mode": "all",
-        "edge_c6_s": 20, "edge_ai_s": 20, "edge_p95_s": 40, "edge_yc_s": 40,
+        "edge_c6_s": 20, "edge_ai_s": 20, "edge_sha3_s": 15, "edge_p95_s": 40, "edge_yc_s": 40,
         "val_rounds": 2,
-        "val_boost_s": 45, "val_trans_s": 45, "val_full_s": 60, "val_ai_s": 30, "val_p95_s": 90, "val_yc_s": 60,
+        "val_boost_s": 35, "val_sha3_s": 30, "val_trans_s": 45, "val_full_s": 45, "val_ai_s": 30, "val_p95_s": 90, "val_yc_s": 60,
         "post_fail_margin": 1,
         "val_max_backoffs": 8,
         "hard_all_s": 300, "core_hop_s": 180, "cold_soak_s": 90,
@@ -77,13 +77,13 @@ PRESET_CFG = {
         "label": "Standard",
         "reserve": 2,
         "top_boost_extra": 1,
-        "floor_base_reserve": 2,
+        "floor_base_reserve": 4,
         "floor_cppc_spread": 3,
         "probe_s": 10, "bisect_s": 12, "probe_yc_s": 12, "bisect_yc_s": 15, "long_yc_s": 20, "confirm_s": 30, "confirm_floor_s": 20, "stretch_s": 2.0,
         "edge_ext_mode": "all",
-        "edge_c6_s": 15, "edge_ai_s": 15, "edge_p95_s": 30, "edge_yc_s": 30,
+        "edge_c6_s": 15, "edge_ai_s": 15, "edge_sha3_s": 10, "edge_p95_s": 30, "edge_yc_s": 30,
         "val_rounds": 1,
-        "val_boost_s": 30, "val_trans_s": 30, "val_full_s": 40, "val_ai_s": 20, "val_p95_s": 60, "val_yc_s": 45,
+        "val_boost_s": 25, "val_sha3_s": 20, "val_trans_s": 30, "val_full_s": 30, "val_ai_s": 20, "val_p95_s": 60, "val_yc_s": 45,
         "post_fail_margin": 1,
         "val_max_backoffs": 6,
         "hard_all_s": 150, "core_hop_s": 90, "cold_soak_s": 45,
@@ -93,13 +93,13 @@ PRESET_CFG = {
         # Same measurement depth as Standard (search accuracy decides safety) - only the margin is smaller.
         "reserve": 1,
         "top_boost_extra": 0,
-        "floor_base_reserve": 1,
+        "floor_base_reserve": 2,
         "floor_cppc_spread": 2,
         "probe_s": 10, "bisect_s": 12, "probe_yc_s": 12, "bisect_yc_s": 15, "long_yc_s": 20, "confirm_s": 30, "confirm_floor_s": 20, "stretch_s": 2.0,
         "edge_ext_mode": "risk",
-        "edge_c6_s": 15, "edge_ai_s": 15, "edge_p95_s": 30, "edge_yc_s": 30,
+        "edge_c6_s": 15, "edge_ai_s": 15, "edge_sha3_s": 10, "edge_p95_s": 30, "edge_yc_s": 30,
         "val_rounds": 1,
-        "val_boost_s": 30, "val_trans_s": 30, "val_full_s": 40, "val_ai_s": 20, "val_p95_s": 60, "val_yc_s": 45,
+        "val_boost_s": 25, "val_sha3_s": 20, "val_trans_s": 30, "val_full_s": 30, "val_ai_s": 20, "val_p95_s": 60, "val_yc_s": 45,
         "post_fail_margin": 1,
         "val_max_backoffs": 6,
         "hard_all_s": 120, "core_hop_s": 90, "cold_soak_s": 45,
@@ -305,7 +305,7 @@ class SmartEngine:
     def _estimate_total_seconds(self):
         p = self.pcfg
         n = self.num_cores
-        deep_s = p["confirm_s"] + p["edge_c6_s"] + p["edge_ai_s"] + p["edge_p95_s"] + p["edge_yc_s"]
+        deep_s = p["confirm_s"] + p["edge_c6_s"] + p["edge_ai_s"] + p.get("edge_sha3_s", 0) + p["edge_p95_s"] + p["edge_yc_s"]
         deep_cores = n if p["edge_ext_mode"] == "all" else (2 * len(self.ccds) if p["edge_ext_mode"] == "anchors" else n // 2 + 2)
         yc_on = bool(getattr(self, "use_ycruncher", True))
         p_step_s = p["probe_s"] + (p.get("probe_yc_s", 0) if yc_on else 0)
@@ -313,7 +313,7 @@ class SmartEngine:
         search_s = n * (3.8 * p_step_s + 2.0 * b_step_s) + deep_cores * deep_s + (n - deep_cores) * p["confirm_s"]
         if p.get("safe_bios"):
             search_s = 0.0
-        val_core_s = p["val_boost_s"] + p["val_trans_s"] + p["val_full_s"] + p["val_ai_s"] + p["val_p95_s"] + p["val_yc_s"]
+        val_core_s = p["val_boost_s"] + p.get("val_sha3_s", 0) + p["val_trans_s"] + p["val_full_s"] + p["val_ai_s"] + p["val_p95_s"] + p["val_yc_s"]
         val_s = p["val_rounds"] * n * (val_core_s * 1.25 + 6.0)   # ~25 % repeats after failures
         soak_s = p["hard_all_s"] + p["core_hop_s"] + p["cold_soak_s"] + 30.0
         power_s = 90 if self.power_mode == "auto" else 5
@@ -643,7 +643,8 @@ class SmartEngine:
             # probing can march 20+ points past the edge into Prime95 hard-lock territory (v1.1.3 field fix).
             if probe_yc and not deep_edge and self.use_ycruncher and self._yc_available and probe_yc_s > 0:
                 t_yp = time.time()
-                ry = self._run_yc(core_id, probe_yc_s, tests=("BKT", "VT3", "SFTv4"))
+                probe_tests = ("BKT", "VT3", "SFTv4", "N63") if probe_yc_s >= 20 else ("BKT", "VT3", "SFTv4")
+                ry = self._run_yc(core_id, probe_yc_s, tests=probe_tests)
                 if ry.get("aborted") or self._aborted():
                     return {"ok": False, "aborted": True, "kind": "aborted"}
                 if ry.get("skipped"):
@@ -681,6 +682,12 @@ class SmartEngine:
                         return {"ok": False, "kind": "hard", "blamed_core": core_id, "reason": f"C{core_id} @ {co_val}: {whea_yc[0]['summary']}"}
 
                 t_d = time.time()
+                if self.pcfg.get("edge_sha3_s", 0) > 0:
+                    r_sh = self.hw.run_stress(mode="sha3_keccak", core=core_id, seconds=self.pcfg["edge_sha3_s"], smt=False)
+                    if r_sh.get("aborted") or self._aborted():
+                        return {"ok": False, "aborted": True, "kind": "aborted"}
+                    if not r_sh.get("ok"):
+                        return {"ok": False, "kind": "hard", "blamed_core": core_id, "reason": f"C{core_id} @ {co_val} failed SHA-3 Keccak ({r_sh.get('failed_stage')})"}
                 r_c6 = self.hw.run_stress(mode="transients", core=core_id, seconds=self.pcfg["edge_c6_s"], smt=False)
                 if r_c6.get("aborted") or self._aborted():
                     return {"ok": False, "aborted": True, "kind": "aborted"}
@@ -1317,10 +1324,11 @@ class SmartEngine:
         p = self.pcfg
         seq = [
             ("boost_trap", p["val_boost_s"]),   # light 1T load at highest boost clock = most common CO failure
+            ("sha3_keccak", p.get("val_sha3_s", 0)),  # 8-way AVX-512 Keccak-f1600 at peak boost (SOTA CO error catcher)
             ("transients", p["val_trans_s"]),   # deep C-state exits + wake spikes
-            ("full", p["val_full_s"]),          # all 9 internal patterns incl. VT3 stream, bigmul & L3
+            ("full", p["val_full_s"]),          # all 10 internal patterns incl. SHA3, VT3 stream, bigmul & L3
             ("ai_gemm", p["val_ai_s"]),         # 12-accumulator AVX-512 GEMM + VNNI (max current)
-            ("ycruncher", p["val_yc_s"]),       # external: y-cruncher Zen 5 native AVX-512 (runs BEFORE Prime95!)
+            ("ycruncher", p["val_yc_s"]),       # external: y-cruncher Zen 5 native AVX-512 (BKT/BBP/SFTv4/N63/VT3)
             ("prime95", p["val_p95_s"]),        # external: Prime95 SSE small FFT (CoreCycler default)
         ]
         return [(m, float(t)) for m, t in seq if t and t > 0]

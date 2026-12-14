@@ -27,6 +27,7 @@
 //   l3_cache    strided read-modify-write pass over up to 16 MB (per worker) with exact restore
 //   bigmul_int  64x64->128-bit limb multiplication + carry chains at Fmax boost (BKT-inspired)
 //   vt3_stream  16 MB L2/L3-thrashing AVX-512 (or AVX2) streaming FMA + cross-lane permute + writeback verify
+//   sha3_keccak NIST Keccak-f[1600] (8-way AVX-512 vprolq/vpternlogq on Zen 5, 64-bit scalar fallback) - SOTA CO catcher
 //   resonance   AVX-512 on/off bursts at 5..250 Hz (VRM load-step resonance)
 //   bench       deterministic FFT + AI-GEMM throughput index ("gops") + effective clock under load
 //   quick/full  rotating mixes of the above in 100 ms time slices (~92 % load; full = all patterns incl. L3)
@@ -64,7 +65,7 @@
 namespace zen5 {
 
 using Clock = std::chrono::steady_clock;
-constexpr const char* ENGINE_VERSION = "2.2.0";
+constexpr const char* ENGINE_VERSION = "2.3.0";
 constexpr int NUM_VARIANTS = 4;  // data/seed variants per kernel (rotated through, all cross-core verified)
 
 #ifdef ZEN5_FAULT_TEST
@@ -94,11 +95,18 @@ inline int g_fault_bit = 0;
             std::memcpy(&var, &_u, 8);                                         \
         }                                                                      \
     } while (0)
+#define ZEN5_FAULT_I512(step, var)                                                             \
+    do {                                                                                       \
+        if ((long long)(step) == g_fault_step) {                                               \
+            var = _mm512_xor_si512(var, _mm512_set1_epi64(1LL << g_fault_bit));                \
+        }                                                                                      \
+    } while (0)
 #else
-#define ZEN5_FAULT(step, var) ((void)0)
-#define ZEN5_FAULT256(step, var) ((void)0)
-#define ZEN5_FAULT_U64(step, var) ((void)0)
-#define ZEN5_FAULT_DBL(step, var) ((void)0)
+#define ZEN5_FAULT(step, var) ((void)(step))
+#define ZEN5_FAULT256(step, var) ((void)(step))
+#define ZEN5_FAULT_U64(step, var) ((void)(step))
+#define ZEN5_FAULT_DBL(step, var) ((void)(step))
+#define ZEN5_FAULT_I512(step, var) ((void)(step))
 #endif
 
 // ----------------------------------------------------------------------------------------------------
@@ -685,13 +693,121 @@ inline uint64_t kernel_vt3_stream_avx2(const double* src, double* dst, size_t n,
     return h;
 }
 
+// 9. NIST FIPS 202 Keccak-f[1600] (SHA-3 core permutation). Cryptographic bit-avalanche makes every single-bit
+//    ALU/rotate/register/L1 error propagate across all 1600 state bits. On Zen 5, the AVX-512 path executes 8
+//    independent 1600-bit sponges simultaneously in 25 ZMM registers using vprolq + vpternlogq (0x96 / 0xD2) at
+//    near-peak single-core boost frequency - the premier community Curve Optimizer error catcher.
+constexpr uint64_t KECCAK_RC[24] = {
+    0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808AULL, 0x8000000080008000ULL,
+    0x000000000000808BULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
+    0x000000000000008AULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000AULL,
+    0x000000008000808BULL, 0x800000000000008BULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
+    0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800AULL, 0x800000008000000AULL,
+    0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL,
+};
+constexpr int KECCAK_ROT[24] = {
+    1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44
+};
+constexpr int KECCAK_PILN[24] = {
+    10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1
+};
+constexpr int SHA3_ITERS = 64;
+
+inline uint64_t rotl64(uint64_t x, int s) { return (x << s) | (x >> (64 - s)); }
+
+inline uint64_t kernel_sha3_keccak_scalar(int iters, uint64_t seed) {
+    uint64_t st[25];
+    uint64_t s = seed ^ 0x510E527FADE682D1ULL;
+    for (int i = 0; i < 25; ++i) { s = mix64(s + static_cast<uint64_t>(i)); st[i] = s; }
+    uint64_t chk = seed;
+    long long step = 0;
+    for (int it = 0; it < iters; ++it) {
+        for (int r = 0; r < 24; ++r) {
+            uint64_t bc[5];
+            for (int x = 0; x < 5; ++x)
+                bc[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
+            for (int x = 0; x < 5; ++x) {
+                uint64_t t = bc[(x + 4) % 5] ^ rotl64(bc[(x + 1) % 5], 1);
+                for (int y = 0; y < 25; y += 5) st[y + x] ^= t;
+            }
+            uint64_t t = st[1];
+            for (int i = 0; i < 24; ++i) {
+                int j = KECCAK_PILN[i];
+                uint64_t tmp = st[j];
+                st[j] = rotl64(t, KECCAK_ROT[i]);
+                t = tmp;
+            }
+            for (int y = 0; y < 25; y += 5) {
+                for (int x = 0; x < 5; ++x) bc[x] = st[y + x];
+                for (int x = 0; x < 5; ++x) st[y + x] ^= (~bc[(x + 1) % 5]) & bc[(x + 2) % 5];
+            }
+            st[0] ^= KECCAK_RC[r];
+            ZEN5_FAULT_U64(step, st[7]);
+            ++step;
+        }
+        chk = mix64(chk ^ st[0] ^ st[12] ^ st[24]);
+    }
+    uint64_t h = chk ^ 0x9B05688C2B3E6C1FULL;
+    for (int i = 0; i < 25; ++i) h = mix64(h ^ st[i]);
+    return h;
+}
+
+__attribute__((target("avx512f,avx512dq,avx512vl")))
+inline uint64_t kernel_sha3_keccak_avx512(int iters, uint64_t seed) {
+    __m512i st[25];
+    for (int i = 0; i < 25; ++i) {
+        alignas(64) uint64_t lanes[8];
+        for (int l = 0; l < 8; ++l)
+            lanes[l] = mix64(seed ^ 0x510E527FADE682D1ULL ^ (static_cast<uint64_t>(i) * 31ULL + static_cast<uint64_t>(l)));
+        st[i] = _mm512_loadu_si512(lanes);
+    }
+    __m512i chk = _mm512_set1_epi64(static_cast<long long>(seed));
+    long long step = 0;
+    for (int it = 0; it < iters; ++it) {
+        for (int r = 0; r < 24; ++r) {
+            __m512i bc[5];
+            for (int x = 0; x < 5; ++x) {
+                __m512i t1 = _mm512_ternarylogic_epi64(st[x], st[x + 5], st[x + 10], 0x96);
+                bc[x] = _mm512_ternarylogic_epi64(t1, st[x + 15], st[x + 20], 0x96);
+            }
+            for (int x = 0; x < 5; ++x) {
+                __m512i t = _mm512_xor_si512(bc[(x + 4) % 5], _mm512_rol_epi64(bc[(x + 1) % 5], 1));
+                for (int y = 0; y < 25; y += 5) st[y + x] = _mm512_xor_si512(st[y + x], t);
+            }
+            __m512i t = st[1];
+            for (int i = 0; i < 24; ++i) {
+                int j = KECCAK_PILN[i];
+                __m512i tmp = st[j];
+                st[j] = _mm512_rolv_epi64(t, _mm512_set1_epi64(KECCAK_ROT[i]));
+                t = tmp;
+            }
+            for (int y = 0; y < 25; y += 5) {
+                for (int x = 0; x < 5; ++x) bc[x] = st[y + x];
+                for (int x = 0; x < 5; ++x)
+                    st[y + x] = _mm512_ternarylogic_epi64(bc[x], bc[(x + 1) % 5], bc[(x + 2) % 5], 0xD2);
+            }
+            st[0] = _mm512_xor_si512(st[0], _mm512_set1_epi64(static_cast<long long>(KECCAK_RC[r])));
+            ZEN5_FAULT_I512(step, st[7]);
+            ++step;
+        }
+        chk = _mm512_add_epi64(chk, _mm512_ternarylogic_epi64(st[0], st[12], st[24], 0x96));
+    }
+    alignas(64) uint64_t o[8];
+    __m512i acc = chk;
+    for (int i = 0; i < 25; ++i) acc = _mm512_xor_si512(_mm512_rol_epi64(acc, 7), st[i]);
+    _mm512_store_si512(o, acc);
+    uint64_t h = seed ^ 0x9B05688C2B3E6C1FULL;
+    for (int i = 0; i < 8; ++i) h = mix64(h ^ o[i]);
+    return h;
+}
+
 // ----------------------------------------------------------------------------------------------------
 // Workspace: identical inputs for reference core and every worker (same data -> same hash).
 // ----------------------------------------------------------------------------------------------------
-enum KernelId { K_BT = 0, K_FFT0, K_FFT1, K_FFT2, K_FFT3, K_FFT4, K_L3, K_AVX2, K_AVX512, K_AI, K_BIGMUL, K_VT3, K_COUNT };
+enum KernelId { K_BT = 0, K_FFT0, K_FFT1, K_FFT2, K_FFT3, K_FFT4, K_L3, K_AVX2, K_AVX512, K_AI, K_BIGMUL, K_VT3, K_SHA3, K_COUNT };
 static const char* const KERNEL_NAMES[K_COUNT] = {"boost_trap", "sse_fft_256", "sse_fft_512", "sse_fft_1024",
                                                   "sse_fft_2048", "sse_fft_4096", "l3_cache", "avx2_fma",
-                                                  "avx512_fma", "ai_gemm", "bigmul_int", "vt3_stream"};
+                                                  "avx512_fma", "ai_gemm", "bigmul_int", "vt3_stream", "sha3_keccak"};
 constexpr size_t FFT_SIZES[5] = {256, 512, 1024, 2048, 4096};
 constexpr size_t VEC_N = 4096;          // 2 x 32 KB doubles -> 64 KB working set (L1D 48 KB + L2)
 constexpr int BT_ITERS = 35000;
@@ -712,6 +828,7 @@ inline uint64_t kernel_work(int kid) {
         case K_AI: return static_cast<uint64_t>(AI_ROUNDS) * GEMM_K * (12ULL * 8ULL * 2ULL + 4ULL * 64ULL * 2ULL);
         case K_BIGMUL: return static_cast<uint64_t>(BIG_ROUNDS) * BIG_LIMBS * BIG_LIMBS * 4ULL;
         case K_VT3: return 32768ULL * 3ULL * 8ULL * 2ULL;
+        case K_SHA3: return static_cast<uint64_t>(SHA3_ITERS) * 24ULL * 25ULL * 8ULL;
         default: {
             size_t n = FFT_SIZES[kid - K_FFT0];
             size_t lg = 0; while ((static_cast<size_t>(1) << lg) < n) ++lg;
@@ -788,6 +905,9 @@ struct Workspace {
             case K_VT3:
                 return avx512 ? kernel_vt3_stream_avx512(vt3_src.data(), vt3_dst.data(), vt3_src.size(), seed)
                               : kernel_vt3_stream_avx2(vt3_src.data(), vt3_dst.data(), vt3_src.size(), seed);
+            case K_SHA3:
+                return avx512 ? kernel_sha3_keccak_avx512(SHA3_ITERS, seed)
+                              : kernel_sha3_keccak_scalar(SHA3_ITERS, seed);
             default: {
                 int k = kid - K_FFT0;
                 return kernel_sse_fft(fft_re[k].data(), fft_im[k].data(), FFT_SIZES[k], seed);
@@ -840,11 +960,12 @@ std::vector<int> kernels_for_mode(const std::string& m, const Workspace& ws) {
     else if (m == "ai_gemm") add(ai_or_vec);
     else if (m == "bigmul_int") add(K_BIGMUL);
     else if (m == "vt3_stream") add(K_VT3);
-    else if (m == "transients" || m == "core_hop") { add(K_BT); add_fft(); add(best_vec); }
+    else if (m == "sha3_keccak") add(K_SHA3);
+    else if (m == "transients" || m == "core_hop") { add(K_BT); add(K_SHA3); add_fft(); add(best_vec); }
     else if (m == "resonance") { add(best_vec); add(K_BT); }
     else if (m == "bench") { add(K_FFT2); add(ai_or_vec); }
-    else if (m == "quick") { add(K_BT); add_fft(); add(K_BIGMUL); add(K_VT3); add(ai_or_vec); add(best_vec); }
-    else { add(K_BT); add_fft(); add(K_BIGMUL); add(K_VT3); add(ai_or_vec); add(best_vec); add(K_AVX2); add(K_L3); }  // full / selftest
+    else if (m == "quick") { add(K_BT); add(K_SHA3); add_fft(); add(K_BIGMUL); add(K_VT3); add(ai_or_vec); add(best_vec); }
+    else { add(K_BT); add(K_SHA3); add_fft(); add(K_BIGMUL); add(K_VT3); add(ai_or_vec); add(best_vec); add(K_AVX2); add(K_L3); }  // full / selftest
     return k;
 }
 
@@ -925,6 +1046,8 @@ void run_worker(const Config& cfg, const CpuFeatures& feat, size_t l3_elems, con
         } else if (m == "vt3_stream") {
             if (!ws.supports(K_VT3)) break;
             ok = check(K_VT3, "vt3_stream");
+        } else if (m == "sha3_keccak") {
+            ok = check(K_SHA3, "sha3_keccak");
         } else if (m == "core_hop") {
             if (!hop_targets.empty()) {
                 const size_t n_hop = hop_targets.size();
@@ -962,32 +1085,34 @@ void run_worker(const Config& cfg, const CpuFeatures& feat, size_t l3_elems, con
                 next_mhz_sample = el + 0.35;
             }
         } else if (m == "quick") {
-            // ~93 % load: 6 x 100 ms heavy slices (incl. VT3 L3-stream + BKT bigmul) + 1 transient burst
-            switch (step % 7) {
-                case 0: ok = slice(K_VT3, "quick_vt3_stream", SLICE_MS); break;
-                case 1: ok = slice(K_BIGMUL, "quick_bigmul", SLICE_MS); break;
-                case 2: ok = slice(K_BT, "quick_boost", SLICE_MS); break;
-                case 3: ok = fft_slice("quick_fft_sweep", SLICE_MS); break;
-                case 4: ok = slice(ai_or_vec, "quick_ai_gemm", SLICE_MS); break;
-                case 5:
-                    sleep_ms(static_cast<unsigned>((step % 21 == 5) ? 95 : (2 + (step % 16))));
+            // ~93 % load: 7 x 100 ms heavy slices (incl. SHA3 Keccak, VT3 L3-stream & BKT bigmul) + 1 transient burst
+            switch (step % 8) {
+                case 0: ok = slice(K_SHA3, "quick_sha3_keccak", SLICE_MS); break;
+                case 1: ok = slice(K_VT3, "quick_vt3_stream", SLICE_MS); break;
+                case 2: ok = slice(K_BIGMUL, "quick_bigmul", SLICE_MS); break;
+                case 3: ok = slice(K_BT, "quick_boost", SLICE_MS); break;
+                case 4: ok = fft_slice("quick_fft_sweep", SLICE_MS); break;
+                case 5: ok = slice(ai_or_vec, "quick_ai_gemm", SLICE_MS); break;
+                case 6:
+                    sleep_ms(static_cast<unsigned>((step % 24 == 6) ? 95 : (2 + (step % 16))));
                     ok = slice(K_BT, "quick_transient", 15);
                     break;
                 default: ok = slice(best_vec, "quick_vector", SLICE_MS); break;
             }
-        } else {  // full / selftest: all 9 patterns, ~92 % load
-            switch (step % 9) {
-                case 0: ok = slice(K_VT3, "vt3_stream", SLICE_MS); break;
-                case 1: ok = slice(K_BIGMUL, "bigmul_int", SLICE_MS); break;
-                case 2: ok = slice(K_BT, "boost_trap", SLICE_MS); break;
-                case 3: ok = fft_slice("sse_fft_sweep", SLICE_MS); break;
-                case 4: ok = slice(ai_or_vec, "ai_gemm", SLICE_MS); break;
-                case 5:
-                    sleep_ms(static_cast<unsigned>((step % 27 == 5) ? 90 : (3 + ((step * 5) % 22))));
+        } else {  // full / selftest: all 10 patterns, ~92 % load
+            switch (step % 10) {
+                case 0: ok = slice(K_SHA3, "sha3_keccak", SLICE_MS); break;
+                case 1: ok = slice(K_VT3, "vt3_stream", SLICE_MS); break;
+                case 2: ok = slice(K_BIGMUL, "bigmul_int", SLICE_MS); break;
+                case 3: ok = slice(K_BT, "boost_trap", SLICE_MS); break;
+                case 4: ok = fft_slice("sse_fft_sweep", SLICE_MS); break;
+                case 5: ok = slice(ai_or_vec, "ai_gemm", SLICE_MS); break;
+                case 6:
+                    sleep_ms(static_cast<unsigned>((step % 30 == 6) ? 90 : (3 + ((step * 5) % 22))));
                     ok = slice(K_BT, "transients", 15);
                     break;
-                case 6: ok = slice(best_vec, "vector_fma", SLICE_MS); break;
-                case 7: ok = slice(K_L3, "l3_cache", SLICE_MS); break;
+                case 7: ok = slice(best_vec, "vector_fma", SLICE_MS); break;
+                case 8: ok = slice(K_L3, "l3_cache", SLICE_MS); break;
                 default:
                     ok = slice(K_AVX2, "avx2_fma", SLICE_MS / 2);
                     sleep_ms(static_cast<unsigned>(1 + (step % 8)));
@@ -1048,7 +1173,7 @@ int run_main(int argc, char** argv) {
         }
     }
     static const char* const MODES[] = {"boost_trap", "sse_fft", "l3_cache", "avx2_fma", "avx512_fma", "ai_gemm",
-                                        "bigmul_int", "vt3_stream", "transients", "core_hop", "resonance", "bench", "quick", "full", "selftest"};
+                                        "bigmul_int", "vt3_stream", "sha3_keccak", "transients", "core_hop", "resonance", "bench", "quick", "full", "selftest"};
     if (std::find_if(std::begin(MODES), std::end(MODES), [&](const char* s) { return cfg.mode == s; }) == std::end(MODES)) {
         std::printf("{\"ok\":false,\"error\":\"unknown mode\"}\n");
         return 1;

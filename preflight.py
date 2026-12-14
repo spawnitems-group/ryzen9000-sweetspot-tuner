@@ -18,15 +18,25 @@ KNOWN = {
     "smudebugtool": "SMUDebugTool – direct SMU access can collide with tuning",
     "pbostudio": "PboStudio – competing Curve Optimizer tool",
     "curvesmith": "CurveSmith – competing Curve Optimizer tool",
+    "corecycler": "CoreCycler – another per-core Curve Optimizer tester is running",
+    "ryzen-smu-cli": "ryzen-smu-cli – competing SMU Curve Optimizer tool",
     "gcc": "Gigabyte Control Center – may overwrite PBO limits or fan/power profiles",
     "armourycrate": "ASUS Armoury Crate – may overwrite CPU power profiles",
     "msi center": "MSI Center – may overwrite PBO power limits",
     "msicenter": "MSI Center – may overwrite PBO power limits",
+    "fancontrol": "FanControl – polls PawnIO/SMU registers in the background",
+    "hwinfo64": "HWiNFO64 – continuous SMU/PCI polling can cause brief boost jitter",
     "prime95": "Prime95 – an external stress test is already running",
     "y-cruncher": "y-cruncher – an external stress test is already running",
+    "24-zn5 ~ komari": "y-cruncher (Zen 5 Komari binary) – an external stress test is already running",
     "25-zn5": "y-cruncher (Zen 5 binary) – an external stress test is already running",
     "22-zn4-kizuna": "y-cruncher (Zen 4/5 binary) – an external stress test is already running",
     "occt": "OCCT – an external stress test is already running",
+    "aida64": "AIDA64 – external benchmark/sensor polling competes with boost tests",
+    "linpack": "Linpack – external stress test is already running",
+    "icue": "Corsair iCUE – frequent polling prevents deep C6 sleep on Ryzen",
+    "lghub": "Logitech G HUB – background polling can disturb single-core boost isolation",
+    "nzxt_cam": "NZXT CAM – continuous sensor polling disturbs single-core boost tests",
     "cinebench": "Cinebench – heavy CPU benchmark distorts single-core boost measurements",
     "obs64": "OBS – video encoding uses CPU cores and prevents clean idle-to-boost tests",
     "obs": "OBS – video encoding uses CPU cores",
@@ -60,7 +70,7 @@ def _windows_processes():
     try:
         out = subprocess.run(
             ["tasklist", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, errors="replace", timeout=10,
             creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
         ).stdout
     except Exception:
@@ -86,8 +96,11 @@ def scan():
             continue
         reason = KNOWN.get(n)
         if not reason:
-            continue
-        prio = 0 if any(k in n for k in ("hydra", "ryzen", "pbo", "smu", "curve", "gcc", "msi", "prime95", "cruncher", "occt")) else 1
+            if any(tok in n for tok in ("zn5", "zn4", "komari", "kizuna")) and ("~" in n or "-" in n):
+                reason = "y-cruncher (Zen 4/5 binary) – an external stress test is already running"
+            else:
+                continue
+        prio = 0 if any(k in n for k in ("hydra", "ryzen", "pbo", "smu", "curve", "corecycler", "gcc", "msi", "prime95", "cruncher", "komari", "kizuna", "zn5", "occt", "aida64", "linpack")) else 1
         e = found.setdefault(n, {"name": name, "reason": reason, "pids": [], "priority": prio})
         e["pids"].append(pid)
     return sorted(found.values(), key=lambda e: (e["priority"], e["name"].lower()))

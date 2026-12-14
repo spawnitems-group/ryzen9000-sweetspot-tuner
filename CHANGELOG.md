@@ -1,5 +1,31 @@
 # Changelog – Ryzen 9000 Sweet-Spot Tuner
 
+## v1.1.6-alpha (2026-12-13) – State-of-the-Art Hardening: SHA-3 Keccak-f1600, y-cruncher N63, WHEA 46, PS1-Windows-Test & Floor-Guard
+
+Umfassendes SOTA-Audit & Hardening auf Basis aktueller Zen-5-Stabilitätsmethodik (CoreCycler 0.11, y-cruncher 0.8.7 `24-ZN5 ~ Komari`, AIDA64 SHA-3 / Keccak-f1600, PawnIO) sowie echter Windows-Feldtests. App `1.1.6-alpha`, SmartEngine `1.1.5`, Stress-Engine `2.3.0`, Bridge `1.2.1`.
+
+### Stress-Engine `zen5_stress.exe` 2.3.0 & externe Tests
+* **Neu: NIST `sha3_keccak` (Keccak-f[1600]) Kernel:** Der anerkannt empfindlichste Curve-Optimizer-Fehlerfänger auf Zen 4/5. Auf Zen 5 führt der AVX-512-Pfad **8 unabhängige 1600-Bit-Sponges parallel** in 25 ZMM-Registern per nativem `vprolq` + `vpternlogq` (`0x96` / `0xD2`) bei nahezu maximalem Single-Core-Boost aus (64-Bit-Scalar-Fallback lokal testbar). Aktiv in `quick`, `full`, `deep_edge`, Phase-5-Validierung und Standalone-Stabilitätsprüfung (`run_check`).
+* **Fehlerinjektion & Compiler:** Alle Kernel inkl. `sha3_keccak`, `bigmul_int`, `vt3_stream` **100,0 % (45/45)** Fehlererkennung; alle 5 `-Wunused-but-set-variable`-Compilerwarnungen beseitigt (**0 C++-Warnungen** unter `-Wall -Wextra`).
+* **`y-cruncher N63` (Classic NTT v2 AVX-512 Integer) ergänzt (`stress_pack.py`, `smart_engine.py`):** In `y-cruncher 0.8.7` reaktivierter Top-Zen-5-Test jetzt Teil der Standard-Suite (`BKT/BBP/SFTv4/N63/VT3`) sowie der Langproben-Zone (`BKT/VT3/SFTv4/N63`).
+
+### SmartEngine 1.1.5 – Floor-Schutz aus dem kompletten v1.1.3-Lauf
+* **`floor_base_reserve` erhöht (Standard `2 → 4`, Safest `4 → 5`, Maximum `1 → 2`):** Behebt den C6-Fall aus PDX-Enigmas v1.1.3-Lauf (C6 bestand `-50` in der Suche, landete bei `-48` und fror in der Validierung). Kerne am `-50`-Boden behalten jetzt mindestens `+4` Reserve (`-46` Bronze bis `-43` Gold) statt riskanter `-48`.
+* **`sha3_keccak` in `deep_edge` (10/15 s) und Phase-5-Validierung (20/30 s)** vor Prime95 integriert (Gesamtlaufzeit bleibt stabil im ~2 h 30 min-Ziel).
+
+### Bridge 1.2.1, PowerShell-Applier & Windows-Hardening
+* **WHEA Event ID `46` ergänzt (`zen5_smu_bridge.cpp`):** Neben WHEA `18` und `19` werden jetzt auch Zen-5-L3-/Memory-WHEA-46-Events nativ über `wevtapi` erfasst.
+* **SMU-Mailbox-Robustheit:** `GlobalPciLock` gibt den Mutex nur frei, wenn er wirklich erworben wurde (kein `ReleaseMutex` nach Timeout); `send_rsmu` wiederholt bei transientem Mailbox-Konflikt (z. B. HWiNFO64/FanControl) einmalig nach 15 ms.
+* **`zen5_pm_compat.h` verschärft:** Prüft zusätzlich `VSoC` (`f[53]`) und `FCLK` (`f[71]`) auf physikalische Plausibilität (`0 / 100 000` Zufallstabellen akzeptiert). Veraltete `"v1.0.0"`-Fehlermeldung aktualisiert.
+* **`apply_sweetspot.ps1` gehärtet & erstmals unter echtem Windows PowerShell 5.1 Ende-zu-Ende getestet:**
+  * Kaltstart-Retry (bis zu 3× mit 5 s Pause), falls der PawnIO-Dienst 5 s nach Windows-Login noch startet.
+  * Locale-sicheres ISO-8601-Parsing (`InvariantCulture` + `RoundtripKind`) und mehrzeilenfestes `Out-String | ConvertFrom-Json`.
+  * **4 echte PowerShell-5.1-End-to-End-Tests** in `tests/test_engine.py`: BIOS-Update-Schutz, Crash-Canary, WHEA-Self-Heal auf Einzelkern und Kaltstart-Retry — alle grün!
+* **Non-English Windows Encoding-Fix (`autotuner.py`, `preflight.py`, `stress_pack.py`, `app_ui.py`):** Alle `subprocess.run`/`Popen`-Aufrufe nutzen `errors="replace"` — beseitigt `UnicodeDecodeError`-Thread-Exceptions durch CP850/OEM-Ausgaben von `schtasks`, `tasklist`, `curl` und PowerShell auf deutschem/internationalem Windows.
+* **`run_check()` & `keep_checked_values()` respektieren `limits_writable`:** Kein unnötiges `set_limits` mehr im CO-only-Modus; `run_check()` nutzt jetzt `boost_trap` + `sha3_keccak` + `full`.
+* **`preflight.py` aktualisiert:** Erkennt jetzt auch `24-ZN5 ~ Komari` (Substring-Match für Zen-4/5-y-cruncher), `CoreCycler`, `ryzen-smu-cli`, `FanControl`, `HWiNFO64`, `AIDA64`, `Linpack`, `iCUE`, `LGHUB`, `NZXT CAM`.
+* **`tests/test_stress_pack.py`:** Die 8 TLS-Fallback-Prüfungen und 4 Parser-Checks laufen jetzt auch direkt unter Windows (`12/12` grün).
+
 ## v1.1.5-alpha (2026-12-09) – „BIOS-sicher“ als Standard, BIOS-Update-Schutz, alle Sprachen
 
 Stufe 2, Teil 3 des Release-Plans (Bewertung 45/100 → Ziel „100“; Patriks Wahl: „BIOS-sicher“ als Standard, Kantensuche auf Wunsch). App `1.1.5-alpha`, SmartEngine `1.1.4` unverändert, Bridge `1.2.0`.
@@ -10,8 +36,22 @@ Stufe 2, Teil 3 des Release-Plans (Bewertung 45/100 → Ziel „100“; Patriks 
 * **`--test-resume`** (bereits im veröffentlichten v1.1.4-Build enthalten, hier dokumentiert): Trockentest von Login-Aufgabe und Countdown auf jedem PC (auch ohne Ryzen 9000), es wird nichts getunt. „Zurück zu Werkseinstellungen“ entfernt jetzt auch die Fortsetzen-Aufgabe.
 * **Übersetzungen vollständig:** alle 9 Sprachen 228/228 UI-Texte (vorher ES/FR/PT/UK/ZH/JA/HI/AR je 106/208). Neuer Build-Gate-Test `tests/test_i18n.py` (Abdeckung + identische Platzhalter).
 * **Vertrauen & Verbreitung vorbereitet:** `CODE_SIGNING_POLICY.md` und `PRIVACY.md` (keine Telemetrie), `.gitlab-ci.yml` (Windows-Build auf GitLab, nur manuell; SignPath-Block auskommentiert), `Publish_GitLab.bat` lädt die neuen Dateien hoch und pusht optional auf einen GitHub-Spiegel (`GITHUB_MIRROR`, nie Force-Push). Schritte: `docs/release/SIGNATUR_UND_SPIEGEL.md`.
+* **Veröffentlichung per Ein-Klick (nur Maintainer):** v1.1.5-alpha wurde am 09.12. über `Release_OneClick.bat` veröffentlicht (`tools/release_oneclick.py`, in allen drei Tunern identisch; Einstellungen in `tools/release_project.json`): Schlüsselprüfung, Tests (`test_engine.py`, `test_i18n.py`, `test_stress_pack.py`), Build, Upload über `Publish_GitLab.bat` (nie Force-Push), VirusTotal-Scan von ZIP und `zen5_smu_bridge.exe`, ZIP + `SHA256SUMS_<Version>.txt` in die GitLab-Package-Registry und das Release mit ausgefüllten Release Notes. Eine schon veröffentlichte Version wird verweigert. Kein Reddit-Post für die CPU-Tuner.
 * README und TESTER_GUIDE neu (Standardmodus, Auto-Fortsetzen-Check als Schritt 0, BIOS-Update-Schutz, Vergleich mit CoreCycler).
 * Tests: `tests/test_engine.py` 59 Prüfungen (neu: Firmware-Merkmal, Schutzreihenfolge im Applier, Pausen-Status, Standard-Preset), Smoke-Tests unter Xvfb für Opt-in-Dialog, BIOS-Update-Dialog und `--test-resume` (Vorbereiten + Bestehen). Simulation unverändert grün (Feldmodell 10,25 Hard-Locks/Lauf bei 8 Seeds, 0 unsichere Kerne). Bridge + Test cross-kompiliert ohne Warnung.
+
+### Veröffentlichung (2026-12-09 21:49)
+* Gebaut und veröffentlicht mit `Release_OneClick.bat` (`tools/release_oneclick.py`: Tests → Build → Quellcode-Upload ohne Force-Push → VirusTotal → GitLab-Release mit Download, Prüfsummen und Beschreibung). Schlüssel liegen verschlüsselt außerhalb des Projektordners.
+* Bridge `1.2.0` ist im Build enthalten (neu mit g++ gebaut).
+* VirusTotal: ZIP 2/66, `zen5_smu_bridge.exe` 1/69 (heuristische Treffer, als Fehlalarm gemeldet). Weiterhin unsigniert.
+* SHA-256 ZIP: `6a40589924a9201183b02a88bf535ba42a8c732c475c241479f596625e302c56`.
+
+### Nachtrag Feldbefund: v1.1.3-Lauf abgeschlossen (PDX-Enigma, 9950X, bis 2026-12-09 07:07)
+* Erster Lauf bis `COMPLETE`: **+3,6 % Leistung, −15,2 W, −6,9 °C** bei `220 W / 158 A / 230 A`. CO `[-20,-15,-16,-37,-41,-16,-42,-38 | -46,-45,-45,-47,-41,-44,-47,-44]`.
+* **11 harte Reboots** im Gesamtlauf, Crash Guard zählte 10. Die Differenz ist der bekannte Verlust aus Log 29 (behoben in v1.1.4); ab Log 30 passte der Zähler zu jedem Abbruch.
+* C6 bestand `-50` in der Suche und fror bei `-48` in der Validierung (Proben zu optimistisch, in v1.1.4 durch Schritt 2, 20-s-`y-cruncher` und `[EDGE-REFINE]` adressiert). Letzter Absturz im All-Core-Test 5C → alle Kerne +1, wie vorgesehen.
+* CCD1 endet 9–15 Punkte unter der BIOS-CO des Testers, 7 von 8 Kanten am Suchboden `-50`. Alltag wird über `apply_log.txt` beobachtet.
+* Zählt nicht als Gate-Lauf für „stabil“ (v1.1.3). Protokoll: `docs/testers/PDX-Enigma/2026-12-09_07_field_run_v1.1.3_complete.md` (intern).
 
 ## v1.1.4-alpha (2026-12-09) – Feld-Forensik v1.1.3 (Logs 28–35, 9950X): Crash Guard, Resume, feinere Probe
 

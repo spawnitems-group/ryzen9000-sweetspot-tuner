@@ -63,7 +63,7 @@ class SimHW:
     """Implements the hardware interface SmartEngine expects (see autotuner.AutoTuner)."""
 
     MODE_SENS = {  # how strongly a pattern provokes CO instability (calibrated from 9950X field logs)
-        "boost_trap": 1.6, "transients": 1.4, "core_hop": 1.3, "prime95": 1.7, "quick": 1.1, "full": 1.0,
+        "boost_trap": 1.6, "sha3_keccak": 1.9, "transients": 1.4, "core_hop": 1.3, "prime95": 1.7, "quick": 1.1, "full": 1.0,
         "sse_fft": 1.2, "ai_gemm": 0.8, "avx512_fma": 0.7, "avx2_fma": 0.7, "ycruncher": 2.0,
         "bench": 0.5, "resonance": 0.8, "l3_cache": 0.4,
     }
@@ -412,7 +412,8 @@ def main():
     ap.add_argument("--seeds", type=int, default=30)
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
-    real_time, real_sleep = smart_engine.time.time, smart_engine.time.sleep
+    real_time, real_sleep, real_fsync = smart_engine.time.time, smart_engine.time.sleep, smart_engine.os.fsync
+    smart_engine.os.fsync = lambda fd: None  # avoid ~50k SSD flushes in offline Monte-Carlo (test_engine tests real fsync)
     failures = 0
     print(f"SmartEngine {smart_engine.ENGINE_VERSION} offline simulation - {args.seeds} silicon samples per preset\n")
     try:
@@ -493,7 +494,7 @@ def main():
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     finally:
-        smart_engine.time.time, smart_engine.time.sleep = real_time, real_sleep
+        smart_engine.time.time, smart_engine.time.sleep, smart_engine.os.fsync = real_time, real_sleep, real_fsync
 
     print("\nSUMMARY:", "ALL CHECKS PASSED" if failures == 0 else f"{failures} CHECK(S) FAILED")
     return 0 if failures == 0 else 1

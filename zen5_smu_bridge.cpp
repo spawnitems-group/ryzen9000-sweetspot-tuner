@@ -54,7 +54,7 @@ constexpr uint32_t CMD_SET_TDC_LIMIT   = 0x57;  // mA (verified on 9950X)
 constexpr uint32_t CMD_SET_EDC_LIMIT   = 0x58;  // mA (verified on 9950X)
 
 // Hard safety clamps (never positive overvolt, never extreme VRM limits)
-constexpr const char* BRIDGE_VERSION = "1.2.0";
+constexpr const char* BRIDGE_VERSION = "1.2.1";
 constexpr int CO_MIN    = -50;
 constexpr int CO_MAX    = 0;
 constexpr int PPT_MIN_W = 45,  PPT_MAX_W = 260;
@@ -426,13 +426,20 @@ class GlobalPciLock {
 public:
     GlobalPciLock() {
         h_ = CreateMutexA(nullptr, FALSE, "Global\\Access_PCI");
-        if (h_) WaitForSingleObject(h_, 3000);
+        if (h_) {
+            DWORD w = WaitForSingleObject(h_, 3000);
+            acquired_ = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
+        }
     }
     ~GlobalPciLock() {
-        if (h_) { ReleaseMutex(h_); CloseHandle(h_); }
+        if (h_) {
+            if (acquired_) ReleaseMutex(h_);
+            CloseHandle(h_);
+        }
     }
 private:
     HANDLE h_ = nullptr;
+    bool acquired_ = false;
 };
 
 class Zen5PawnSmu {
@@ -532,15 +539,19 @@ public:
 
     bool send_rsmu(uint32_t cmd, uint32_t args[6]) {
         if (!ready_) return false;
-        GlobalPciLock lock;
-        ULONG64 in_buf[7] = { cmd, args[0], args[1], args[2], args[3], args[4], args[5] };
-        ULONG64 out_buf[6] = {0};
-        SIZE_T ret = 0;
-        HRESULT hr = p_exec_(handle_, "ioctl_send_smu_command", in_buf, 7, out_buf, 6, &ret);
-        last_hr = static_cast<uint32_t>(hr);
-        if (SUCCEEDED(hr)) {
-            for (size_t i = 0; i < 6 && i < ret; ++i) args[i] = static_cast<uint32_t>(out_buf[i]);
-            return true;
+        // Retry once after 15 ms on transient mailbox contention (e.g. HWiNFO64 / FanControl polling).
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            GlobalPciLock lock;
+            ULONG64 in_buf[7] = { cmd, args[0], args[1], args[2], args[3], args[4], args[5] };
+            ULONG64 out_buf[6] = {0};
+            SIZE_T ret = 0;
+            HRESULT hr = p_exec_(handle_, "ioctl_send_smu_command", in_buf, 7, out_buf, 6, &ret);
+            last_hr = static_cast<uint32_t>(hr);
+            if (SUCCEEDED(hr)) {
+                for (size_t i = 0; i < 6 && i < ret; ++i) args[i] = static_cast<uint32_t>(out_buf[i]);
+                return true;
+            }
+            if (attempt == 0) Sleep(15);
         }
         last_error = "RSMU cmd " + hex32(cmd) + " failed (" + hex32(last_hr) + ")";
         return false;
@@ -772,7 +783,7 @@ public:
         }
         if (clean_ts.size() < 19) return false;
         std::string xpath =
-            "*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger'] and (EventID=18 or EventID=19) "
+            "*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger'] and (EventID=18 or EventID=19 or EventID=46) "
             "and TimeCreated[@SystemTime>='" + clean_ts + "']]]";
         std::wstring wxpath = utf8_to_wide(xpath);
 
@@ -791,8 +802,9 @@ public:
                         std::string xml = wide_to_utf8(std::wstring(wbuf.data()));
                         WheaHit h;
                         int eid = parse_int_after(xml, "<EventID");
-                        if (eid == 18 || eid == 19) h.id = eid;
+                        if (eid == 18 || eid == 19 || eid == 46) h.id = eid;
                         else if (xml.find(">19</EventID>") != std::string::npos) h.id = 19;
+                        else if (xml.find(">46</EventID>") != std::string::npos) h.id = 46;
                         else h.id = 18;
 
                         int apic = parse_int_after(xml, "Name='ApicId'>");
@@ -1114,7 +1126,7 @@ int main(int argc, char** argv) {
     }
 
     if (!cpu.is_supported) {
-        print_error("v1.0.0 supports AMD Ryzen 9 9950X (detected: " + cpu.brand +
+        print_error("Ryzen 9000 Sweet-Spot Tuner currently supports AMD Ryzen 9 9950X (detected: " + cpu.brand +
                     "). Additional Ryzen 9000 CPUs follow one by one after silicon verification.");
         return 3;
     }

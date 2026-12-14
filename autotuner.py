@@ -28,7 +28,7 @@ APPLY_PS1 = os.path.join(WORK_DIR, "apply_sweetspot.ps1")
 APPLY_BAT = os.path.join(WORK_DIR, "apply_sweetspot.bat")
 TASK_NAME = "SpawnItems_Ryzen9000_SweetSpot_Apply"
 REPORT_FILE = os.path.join(WORK_DIR, "zen5_tuning_report.json")
-APP_VERSION = "1.1.5-alpha"
+APP_VERSION = "1.1.6-alpha"
 
 
 class KeepAwake:
@@ -69,7 +69,7 @@ def run_bridge(args, timeout=10):
     cmd = [BRIDGE_EXE] + [str(a) for a in args]
     try:
         p = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout,
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
             creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         lines = [l.strip() for l in (p.stdout or "").splitlines() if l.strip().startswith("{")]
@@ -130,7 +130,7 @@ class BridgeDaemon:
             self._proc = subprocess.Popen(
                 [BRIDGE_EXE, "--daemon"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, bufsize=1,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
                 creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             line = self._proc.stdout.readline() if self._proc.stdout else ""
@@ -279,11 +279,12 @@ def install_autostart(res, work_dir=WORK_DIR):
         "fw": res.get("fw"),
     })
 
-    ps1 = r"""# SpawnItems Ryzen 9000 Sweet-Spot - silent logon / sleep-resume applier (v1.1.0)
+    ps1 = r"""# SpawnItems Ryzen 9000 Sweet-Spot - silent logon / sleep-resume applier (v1.1.6)
 # Safety model (SMU values are volatile: after ANY reboot the BIOS values are active again):
+#  0) Firmware guard: SMU/PM-table version or BIOS CO changed -> apply NOTHING and pause auto-apply.
 #  1) Crash canary: if the previous apply did not finish (crash within 20 s of applying), this boot applies
 #     NOTHING and all cores are backed off by +1 for the next boot. 3 canary hits -> auto-apply disabled.
-#  2) WHEA 18/19 since last apply -> the attributed core is backed off by +2.
+#  2) WHEA 18/19/46 since last apply -> the attributed core is backed off by +2.
 #  3) Unexpected shutdown (Kernel-Power 41) without WHEA attribution -> all cores +1 (max 3 field back-offs,
 #     then auto-apply disables itself and the user is asked to re-validate in the app).
 $ErrorActionPreference = 'SilentlyContinue'
@@ -294,17 +295,18 @@ $canary = Join-Path $dir '.apply_canary'
 $logPath = Join-Path $dir 'apply_log.txt'
 function Log($m) { Add-Content -Path $logPath -Value ("[" + (Get-Date).ToString("s") + "] " + $m) }
 function Save($d) { [IO.File]::WriteAllText($valsPath, ($d | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding $false)) }
+function ParseIso($s) { [DateTime]::Parse($s, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) }
 if (-not (Test-Path $bridge) -or -not (Test-Path $valsPath)) { exit 0 }
 $data = [IO.File]::ReadAllText($valsPath) | ConvertFrom-Json
 if ($data.disabled) { Log "auto-apply disabled (re-validate in the app)"; exit 0 }
 if ($null -eq $data.field_backoffs) { $data | Add-Member -NotePropertyName field_backoffs -NotePropertyValue 0 -Force }
 if ($null -eq $data.crash_count) { $data | Add-Member -NotePropertyName crash_count -NotePropertyValue 0 -Force }
 
-# 0) Firmware guard (v1.1.4): tuned CO values belong to one BIOS/AGESA. After a BIOS update (SMU or PM-table
+# 0) Firmware guard (v1.1.4+): tuned CO values belong to one BIOS/AGESA. After a BIOS update (SMU or PM-table
 #    version changed) or a changed BIOS Curve Optimizer, apply NOTHING and ask for a re-validation in the app.
 if ($data.fw) {
     $fw = $null
-    try { $fw = (& $bridge --info) | ConvertFrom-Json } catch {}
+    try { $fw = ((& $bridge --info) | Out-String) | ConvertFrom-Json } catch {}
     if ($fw -and $fw.ok) {
         $why = @()
         if ($data.fw.smu_version -and $fw.smu_version -and $fw.smu_version -ne $data.fw.smu_version) { $why += ("SMU " + $data.fw.smu_version + " -> " + $fw.smu_version) }
@@ -345,12 +347,12 @@ if (Test-Path $canary) {
     exit 0
 }
 
-# 2) WHEA 18/19 since last apply (exact core attribution)
+# 2) WHEA 18/19/46 since last apply (exact core attribution)
 $wheaHit = $false
 if ($data.last_apply) {
-    $sinceDt = [DateTime]::Parse($data.last_apply)
+    $sinceDt = ParseIso $data.last_apply
     $sinceUtc = $sinceDt.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
-    $wraw = & $bridge --whea-since $sinceUtc
+    $wraw = ((& $bridge --whea-since $sinceUtc) | Out-String)
     try {
         $wj = $wraw | ConvertFrom-Json
         if ($wj.ok -and $wj.whea.Count -gt 0) {
@@ -372,19 +374,34 @@ if ($data.last_apply) {
     if ($data.disabled) { $data.last_apply = (Get-Date).ToString("o"); Save $data; exit 0 }
 }
 
-# 4) Apply under crash canary
+# 4) Apply under crash canary (retry up to 3x in case PawnIO service is still starting after cold boot)
 Set-Content -Path $canary -Value (Get-Date).ToString("o") -Encoding ascii
 $coCsv = ($data.co -join ',')
-$r1 = & $bridge --set-co-all $coCsv
-if ($data.limits_writable -ne $false -and $data.limits) {
-    $r2 = & $bridge --set-limits ([int]$data.limits.ppt_w) ([int]$data.limits.tdc_a) ([int]$data.limits.edc_a)
+$r1 = ''
+$coOk = $false
+for ($try = 1; $try -le 3; $try++) {
+    $r1 = ((& $bridge --set-co-all $coCsv) | Out-String).Trim()
+    try {
+        $j1 = $r1 | ConvertFrom-Json
+        if ($j1 -and $j1.ok) { $coOk = $true; break }
+    } catch {}
+    if ($try -lt 3) { Start-Sleep -Seconds 5 }
 }
-Start-Sleep -Seconds 20
-Remove-Item $canary -Force
-$data.crash_count = 0
-$data.last_apply = (Get-Date).ToString("o")
-Save $data
-Log ("applied CO " + $coCsv + " | " + $r1)
+$r2 = ''
+if ($coOk -and $data.limits_writable -ne $false -and $data.limits) {
+    $r2 = ((& $bridge --set-limits ([int]$data.limits.ppt_w) ([int]$data.limits.tdc_a) ([int]$data.limits.edc_a)) | Out-String).Trim()
+}
+if ($coOk) {
+    Start-Sleep -Seconds 20
+    Remove-Item $canary -Force
+    $data.crash_count = 0
+    $data.last_apply = (Get-Date).ToString("o")
+    Save $data
+    Log ("applied CO " + $coCsv + " | " + $r1 + ($(if ($r2) { " | " + $r2 } else { "" })))
+} else {
+    Remove-Item $canary -Force
+    Log ("WARN: could not apply CO after 3 attempts (PawnIO not ready?): " + $r1)
+}
 """
     with open(APPLY_PS1, "w", encoding="utf-8") as f:
         f.write(ps1)
@@ -426,7 +443,7 @@ Log ("applied CO " + $coCsv + " | " + $r1)
             f.write(xml)
         r = subprocess.run(
             ["schtasks", "/Create", "/TN", TASK_NAME, "/XML", xml_path, "/F"],
-            capture_output=True, text=True, timeout=15, creationflags=CREATE_NO_WINDOW,
+            capture_output=True, text=True, errors="replace", timeout=15, creationflags=CREATE_NO_WINDOW,
         )
         return r.returncode == 0
     except Exception:
@@ -445,7 +462,7 @@ def remove_autostart():
     try:
         r = subprocess.run(
             ["schtasks", "/Delete", "/TN", TASK_NAME, "/F"],
-            capture_output=True, text=True, timeout=10, creationflags=CREATE_NO_WINDOW,
+            capture_output=True, text=True, errors="replace", timeout=10, creationflags=CREATE_NO_WINDOW,
         )
         return r.returncode == 0
     except Exception:
@@ -458,7 +475,7 @@ def has_autostart():
     try:
         r = subprocess.run(
             ["schtasks", "/Query", "/TN", TASK_NAME],
-            capture_output=True, text=True, timeout=8, creationflags=CREATE_NO_WINDOW,
+            capture_output=True, text=True, errors="replace", timeout=8, creationflags=CREATE_NO_WINDOW,
         )
         return r.returncode == 0
     except Exception:
@@ -648,7 +665,7 @@ def register_resume_task():
             f.write(xml)
         r = subprocess.run(
             ["schtasks", "/Create", "/TN", RESUME_TASK_NAME, "/XML", xml_path, "/F"],
-            capture_output=True, text=True, timeout=15, creationflags=CREATE_NO_WINDOW,
+            capture_output=True, text=True, errors="replace", timeout=15, creationflags=CREATE_NO_WINDOW,
         )
         return r.returncode == 0
     except Exception:
@@ -673,7 +690,7 @@ def clear_resume_request():
     try:
         r = subprocess.run(
             ["schtasks", "/Delete", "/TN", RESUME_TASK_NAME, "/F"],
-            capture_output=True, text=True, timeout=10, creationflags=CREATE_NO_WINDOW,
+            capture_output=True, text=True, errors="replace", timeout=10, creationflags=CREATE_NO_WINDOW,
         )
         return r.returncode == 0
     except Exception:
@@ -824,7 +841,7 @@ class AutoTuner:
             cmd.append("--smt")
 
         proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
             creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         t0 = time.monotonic()
@@ -871,6 +888,11 @@ class AutoTuner:
         try:
             with open(LOG_FILE, "w", encoding="utf-8") as f:
                 f.write(f"=== Ryzen 9000 Sweet-Spot Tuner v{APP_VERSION} ({datetime.datetime.now().isoformat()}) ===\n")
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
         except OSError:
             pass
 
@@ -1013,7 +1035,8 @@ class AutoTuner:
             target_lim = tuple(custom_limits or prev_limits)
 
         self.apply_co_all(target_co)
-        self.set_limits(*target_lim)
+        if self.limits_writable:
+            self.set_limits(*target_lim)
         self.log(f"[CHECK] Testing CO {target_co} | {target_lim[0]}W / {target_lim[1]}A / {target_lim[2]}A ...")
 
         total_s = max(60, int(minutes) * 60)
@@ -1036,9 +1059,11 @@ class AutoTuner:
                 self.progress(c / (n_cores + 3.0), "hardening", max(0, total_s - int(time.time() - t0)))
                 self.core_update({"id": c, "ccd": 0 if c < 8 else 1, "co": target_co[c], "status": "testing"})
                 samples = []
-                r = self.run_stress(mode="boost_trap", core=c, seconds=max(5, per_core_s * 0.4), sample_cb=lambda s: samples.append(s))
+                r = self.run_stress(mode="boost_trap", core=c, seconds=max(4, per_core_s * 0.30), sample_cb=lambda s: samples.append(s))
                 if r.get("ok"):
-                    r = self.run_stress(mode="full", core=c, seconds=max(5, per_core_s * 0.6), sample_cb=lambda s: samples.append(s))
+                    r = self.run_stress(mode="sha3_keccak", core=c, seconds=max(4, per_core_s * 0.25), sample_cb=lambda s: samples.append(s))
+                if r.get("ok"):
+                    r = self.run_stress(mode="full", core=c, seconds=max(5, per_core_s * 0.45), sample_cb=lambda s: samples.append(s))
                 for s in samples:
                     max_temp = max(max_temp, float(s.get("tdie_c") or 0.0))
                 if not r.get("ok"):
@@ -1073,10 +1098,12 @@ class AutoTuner:
             awake.__exit__(None, None, None)
             if mode in ("tuned", "current") and ok:
                 self.apply_co_all(target_co)
-                self.set_limits(*target_lim)
+                if self.limits_writable:
+                    self.set_limits(*target_lim)
             else:
                 self.apply_co_all(prev_co)
-                self.set_limits(*prev_limits)
+                if self.limits_writable:
+                    self.set_limits(*prev_limits)
 
         self.progress(1.0 if ok else 0.0, "completed" if ok else "baseline", 0)
         self.result_plain = {
@@ -1093,7 +1120,8 @@ class AutoTuner:
             return False
         self.apply_co_all(r["co"])
         lim = r["limits"]
-        self.set_limits(lim["ppt_w"], lim["tdc_a"], lim["edc_a"])
+        if self.limits_writable:
+            self.set_limits(lim["ppt_w"], lim["tdc_a"], lim["edc_a"])
         if self.autostart:
             install_autostart(r, WORK_DIR)
         write_bios_manual_file(r)

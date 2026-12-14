@@ -20,7 +20,7 @@ import urllib.request
 import zipfile
 
 CREATE_NO_WINDOW = 0x08000000
-UA_HDR = {"User-Agent": "Ryzen9000-SweetSpot-Tuner/1.1.4"}
+UA_HDR = {"User-Agent": "Ryzen9000-SweetSpot-Tuner/1.1.6"}
 
 PAWNIO_API_URL = "https://api.github.com/repos/namazso/PawnIO.Setup/releases/latest"
 PAWNIO_FALLBACK_URL = "https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe"
@@ -228,7 +228,7 @@ def _win_download(url, dst_path, timeout):
                 "-A", UA_HDR["User-Agent"], "-o", dst_path, url]
         for extra in (["--ssl-revoke-best-effort"], []):       # option unknown on very old curl.exe -> retry without
             try:
-                r = subprocess.run(base[:1] + extra + base[1:], capture_output=True, text=True,
+                r = subprocess.run(base[:1] + extra + base[1:], capture_output=True, text=True, errors="replace",
                                    timeout=int(timeout) + 150, creationflags=CREATE_NO_WINDOW)
                 if r.returncode == 0 and os.path.isfile(dst_path) and os.path.getsize(dst_path) > 0:
                     return None
@@ -243,7 +243,7 @@ def _win_download(url, dst_path, timeout):
                "Invoke-WebRequest -UseBasicParsing -Uri $env:SST_URL -OutFile $env:SST_OUT -UserAgent $env:SST_UA")
         try:
             r = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", cmd],
-                               capture_output=True, text=True, env=env, timeout=int(timeout) + 150,
+                               capture_output=True, text=True, errors="replace", env=env, timeout=int(timeout) + 150,
                                creationflags=CREATE_NO_WINDOW)
             if r.returncode == 0 and os.path.isfile(dst_path) and os.path.getsize(dst_path) > 0:
                 return None
@@ -438,7 +438,7 @@ def install_pawnio(work_dir, progress=None, log=None):
                         progress(0.68, "Installing signed PawnIO driver …")
                     r = subprocess.run(
                         [setup_exe, "-install", "-silent"],
-                        capture_output=True, text=True, timeout=90,
+                        capture_output=True, text=True, errors="replace", timeout=90,
                         creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
                     )
                     installed_ok = (r.returncode in PAWNIO_OK_EXIT)
@@ -452,7 +452,7 @@ def install_pawnio(work_dir, progress=None, log=None):
                 r = subprocess.run(
                     ["winget", "install", "-e", "--id", "namazso.PawnIO", "--silent",
                      "--accept-package-agreements", "--accept-source-agreements"],
-                    capture_output=True, text=True, timeout=120,
+                    capture_output=True, text=True, errors="replace", timeout=120,
                     creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
                 )
                 if r.returncode not in PAWNIO_OK_EXIT and not status(work_dir).get("pawnio_dll"):
@@ -798,7 +798,7 @@ def _yc_status(text):
     return "progress"
 
 
-def run_ycruncher_core(work_dir, core_id, seconds, stop_event=None, tests=("BKT", "BBP", "SFTv4", "VT3"), log_cb=None, smt_stride=2):
+def run_ycruncher_core(work_dir, core_id, seconds, stop_event=None, tests=("BKT", "BBP", "SFTv4", "N63", "VT3"), log_cb=None, smt_stride=2):
     """Runs y-cruncher hidden (console app, CREATE_NO_WINDOW, output redirected) pinned to physical core_id.
     Streams every finished test ("BKT: Passed ...") live into log_cb. Judges output strictly after
     'Allocating Memory'. Config/tool problems are reported as skipped (tool_error) - never as a CPU error."""

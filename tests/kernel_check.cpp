@@ -120,6 +120,11 @@ int main() {
             return kernel_bigmul_int(ws.big_a.data(), ws.big_b.data(), ws.big_work.data(), ws.big_prod.data(), BIG_ROUNDS, variant_seed(K_BIGMUL, 0));
         }, big_steps, bits, nb);
         EXPECT(r >= 99.9, "bigmul_int detection %.1f%%", r);
+        long long sha_steps = static_cast<long long>(SHA3_ITERS) * 24LL;
+        r = detection_rate("sha3_keccak (scalar)", [&] {
+            return kernel_sha3_keccak_scalar(SHA3_ITERS, variant_seed(K_SHA3, 0));
+        }, sha_steps, bits, nb);
+        EXPECT(r >= 99.9, "sha3_keccak scalar detection %.1f%%", r);
     }
     if (f.has_avx2()) {
         long long steps = static_cast<long long>(AVX2_REPS) * (VEC_N / 8);
@@ -137,6 +142,9 @@ int main() {
         long long vt3_steps = std::min<long long>((ws.vt3_src.size() / 8) >> 1, 32768LL);
         double rv = detection_rate("vt3_stream (AVX-512)", [&] { return kernel_vt3_stream_avx512(ws.vt3_src.data(), ws.vt3_dst.data(), ws.vt3_src.size(), variant_seed(K_VT3, 1)); }, vt3_steps, bits, nb);
         EXPECT(rv >= 99.9, "vt3_stream AVX-512 detection %.1f%%", rv);
+        long long sha_steps = static_cast<long long>(SHA3_ITERS) * 24LL;
+        double rs = detection_rate("sha3_keccak (8x AVX-512)", [&] { return kernel_sha3_keccak_avx512(SHA3_ITERS, variant_seed(K_SHA3, 2)); }, sha_steps, bits, nb);
+        EXPECT(rs >= 99.9, "sha3_keccak AVX-512 detection %.1f%%", rs);
     }
     if (f.has_vnni()) {
         long long steps = static_cast<long long>(AI_ROUNDS) * GEMM_K;

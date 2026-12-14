@@ -45,10 +45,6 @@ def p95_case(work, script):
 
 
 def main():
-    if os.name == "nt":
-        print("skipped on Windows (fake tools are shell scripts)")
-        return 0
-    work = tempfile.mkdtemp(prefix="zen5pack_")
     fails = 0
 
     def check(name, cond, detail=""):
@@ -57,51 +53,59 @@ def main():
         if not cond:
             fails += 1
 
-    try:
-        print("y-cruncher runner")
-        hdr = YC_HEADER.replace("\n", "\\n")
-        r, logs = yc_case(work, f'printf "{hdr}"; sleep 1; '
-                                 r'printf "Running BKT:  12%%\rRunning BKT:  Passed  Test Speed: 51.9%%\n"; '
-                                 r'printf "Running BBP:  Passed\nRunning SFTv4:  Passed\nRunning VT3:  Passed\n"; exit 0' + "\n")
-        check("pass with \\r progress fragments", r.get("ok") and r.get("passed") == 4 and not r.get("skipped"), r)
-        check("live lines in technical log", any("BKT: Passed" in ln for ln in logs) and any("PASS (4 test runs" in ln for ln in logs), logs)
-        check("progress fragments not logged", not any("12%" in ln for ln in logs), logs)
-        check("config + output files cleaned up", not any(f.startswith("_yc_core") for f in os.listdir(work)), os.listdir(work))
+    if os.name == "nt":
+        print("fake shell-tool tests skipped on Windows (running TLS + parser checks)")
+        check("y-cruncher status parser: Passed", sp._yc_status("Passed Test Speed: 1.5 * 10^09") == "passed")
+        check("y-cruncher status parser: Failed", sp._yc_status("Failed (ConvolutionFailedException)") == "failed")
+        check("y-cruncher status parser: progress", sp._yc_status("12% ...") == "progress")
+        check("Prime95 error regex catches FATAL ERROR", bool(sp.P95_ERR_RE.search("FATAL ERROR: Rounding was 0.5")))
+    else:
+        work = tempfile.mkdtemp(prefix="zen5pack_")
+        try:
+            print("y-cruncher runner")
+            hdr = YC_HEADER.replace("\n", "\\n")
+            r, logs = yc_case(work, f'printf "{hdr}"; sleep 1; '
+                                     r'printf "Running BKT:  12%%\rRunning BKT:  Passed  Test Speed: 51.9%%\n"; '
+                                     r'printf "Running BBP:  Passed\nRunning SFTv4:  Passed\nRunning VT3:  Passed\n"; exit 0' + "\n")
+            check("pass with \\r progress fragments", r.get("ok") and r.get("passed") == 4 and not r.get("skipped"), r)
+            check("live lines in technical log", any("BKT: Passed" in ln for ln in logs) and any("PASS (4 test runs" in ln for ln in logs), logs)
+            check("progress fragments not logged", not any("12%" in ln for ln in logs), logs)
+            check("config + output files cleaned up", not any(f.startswith("_yc_core") for f in os.listdir(work)), os.listdir(work))
 
-        r, _ = yc_case(work, f'printf "{hdr}"; printf "Running BKT:  Passed\nRunning SFTv4:  Failed  (coefficient mismatch)\n"; exit 1\n')
-        check("real computation error -> CPU failure", r.get("ok") is False and "SFTv4" in r.get("reason", ""), r)
+            r, _ = yc_case(work, f'printf "{hdr}"; printf "Running BKT:  Passed\nRunning SFTv4:  Failed  (coefficient mismatch)\n"; exit 1\n')
+            check("real computation error -> CPU failure", r.get("ok") is False and "SFTv4" in r.get("reason", ""), r)
 
-        r, _ = yc_case(work, 'printf "ParseException: Invalid Configuration\\n"; exit 1\n')
-        check("config error -> skipped, not a CPU error", r.get("ok") and r.get("skipped") and r.get("tool_error"), r)
+            r, _ = yc_case(work, 'printf "ParseException: Invalid Configuration\\n"; exit 1\n')
+            check("config error -> skipped, not a CPU error", r.get("ok") and r.get("skipped") and r.get("tool_error"), r)
 
-        r, _ = yc_case(work, 'printf "starting...\\n"; exit 5\n')
-        check("crash before test start -> failure", r.get("ok") is False, r)
+            r, _ = yc_case(work, 'printf "starting...\\n"; exit 5\n')
+            check("crash before test start -> failure", r.get("ok") is False, r)
 
-        r, _ = yc_case(work, f'printf "{hdr}"; exit 0\n')
-        check("no finished test -> skipped", r.get("ok") and r.get("skipped"), r)
+            r, _ = yc_case(work, f'printf "{hdr}"; exit 0\n')
+            check("no finished test -> skipped", r.get("ok") and r.get("skipped"), r)
 
-        r, _ = yc_case(work, f'printf "{hdr}"; printf "Running BKT:  Passed\\n"; exit 3\n')
-        check("non-zero exit after start -> failure", r.get("ok") is False, r)
+            r, _ = yc_case(work, f'printf "{hdr}"; printf "Running BKT:  Passed\\n"; exit 3\n')
+            check("non-zero exit after start -> failure", r.get("ok") is False, r)
 
-        print("Prime95 runner")
-        r, logs, d = p95_case(work, 'echo "[Worker #1] Self-test 4K passed!" > results.txt; sleep 1; '
-                                    'echo "[Worker #1] Self-test 5K passed!" >> results.txt; sleep 30\n')
-        check("pass", r.get("ok") and not r.get("skipped"), r)
-        check("results.txt lines in technical log", any("Self-test 4K passed" in ln for ln in logs) and any("PASS" in ln for ln in logs), logs)
-        cfg = sp._read_text(os.path.join(d, "prime.txt")) + sp._read_text(os.path.join(d, "local.txt"))
-        check("hidden + SSE-only config", all(k in cfg for k in ("StartMinimized=1", "TrayIcon=0", "HideIcon=1", "CpuSupportsAVX=0", "CpuSupportsAVX512F=0", "TortureThreads=1")), cfg)
+            print("Prime95 runner")
+            r, logs, d = p95_case(work, 'echo "[Worker #1] Self-test 4K passed!" > results.txt; sleep 1; '
+                                        'echo "[Worker #1] Self-test 5K passed!" >> results.txt; sleep 30\n')
+            check("pass", r.get("ok") and not r.get("skipped"), r)
+            check("results.txt lines in technical log", any("Self-test 4K passed" in ln for ln in logs) and any("PASS" in ln for ln in logs), logs)
+            cfg = sp._read_text(os.path.join(d, "prime.txt")) + sp._read_text(os.path.join(d, "local.txt"))
+            check("hidden + SSE-only config", all(k in cfg for k in ("StartMinimized=1", "TrayIcon=0", "HideIcon=1", "CpuSupportsAVX=0", "CpuSupportsAVX512F=0", "TortureThreads=1")), cfg)
 
-        r, _, _ = p95_case(work, 'echo "FATAL ERROR: Rounding was 0.5, expected less than 0.4" > results.txt; sleep 30\n')
-        check("rounding error -> CPU failure", r.get("ok") is False and "FATAL ERROR" in r.get("reason", ""), r)
+            r, _, _ = p95_case(work, 'echo "FATAL ERROR: Rounding was 0.5, expected less than 0.4" > results.txt; sleep 30\n')
+            check("rounding error -> CPU failure", r.get("ok") is False and "FATAL ERROR" in r.get("reason", ""), r)
 
-        r, _, _ = p95_case(work, 'exit 0\n')
-        check("early exit -> failure", r.get("ok") is False and "exited early" in r.get("reason", ""), r)
+            r, _, _ = p95_case(work, 'exit 0\n')
+            check("early exit -> failure", r.get("ok") is False and "exited early" in r.get("reason", ""), r)
 
-        shutil.rmtree(os.path.join(work, "prime95"))
-        shutil.rmtree(os.path.join(work, "ycruncher"))
-        check("not installed -> skipped", sp.run_prime95_core(work, 0, 1).get("skipped") and sp.run_ycruncher_core(work, 0, 1).get("skipped"))
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(os.path.join(work, "prime95"))
+            shutil.rmtree(os.path.join(work, "ycruncher"))
+            check("not installed -> skipped", sp.run_prime95_core(work, 0, 1).get("skipped") and sp.run_ycruncher_core(work, 0, 1).get("skipped"))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
 
     # ---- network layer: certificate error -> Windows TLS fallback (simulated), other errors unchanged ----
     import ssl
