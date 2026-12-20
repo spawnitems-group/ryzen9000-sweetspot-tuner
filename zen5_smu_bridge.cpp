@@ -20,11 +20,15 @@
 #include <windows.h>
 #include <winevt.h>
 
-// kernel32!GetSystemCpuSetInformation (Windows 10+), imported under a private C name via an asm label:
-// MinGW-w64 <= 11 headers lack the declaration, newer ones have it - this works with both without conflicts.
+// kernel32!GetSystemCpuSetInformation (Windows 10+): MSVC Windows SDK declares it directly;
+// MinGW-w64 <= 11 headers lack the declaration, newer ones have it - asm alias works with both.
+#ifdef _MSC_VER
+#define zen5_GetSystemCpuSetInformation GetSystemCpuSetInformation
+#else
 extern "C" __declspec(dllimport) BOOL WINAPI zen5_GetSystemCpuSetInformation(
     PSYSTEM_CPU_SET_INFORMATION Information, ULONG BufferLength, PULONG ReturnedLength, HANDLE Process,
     ULONG Flags) __asm__("GetSystemCpuSetInformation");
+#endif
 #include <intrin.h>
 
 #include <algorithm>
@@ -198,12 +202,19 @@ double measure_live_mhz(int logical_cpu = -1) {
     QueryPerformanceFrequency(&freq);
     // Dependent IMUL chain (3-cycle latency on Zen 3/4/5) - cannot be folded at rename like "add $1".
     uint64_t x = 0x9E3779B97F4A7C15ULL;
-    const uint64_t mul = 0xD1B54A32D192ED03ULL;
+    volatile uint64_t vmul = 0xD1B54A32D192ED03ULL;
+    const uint64_t mul = vmul;
     double best = 0.0;
     const int iters = 45000;  // x 32 imul x 3 cycles = 4.32 M cycles
     for (int k = 0; k < 3; ++k) {
         QueryPerformanceCounter(&t0);
         for (int i = 0; i < iters; ++i) {
+#ifdef _MSC_VER
+            x *= mul; x *= mul; x *= mul; x *= mul; x *= mul; x *= mul; x *= mul; x *= mul;
+            x *= mul; x *= mul; x *= mul; x *= mul; x *= mul; x *= mul; x *= mul; x *= mul;
+            x *= mul; x *= mul; x *= mul; x *= mul; x *= mul; x *= mul; x *= mul; x *= mul;
+            x *= mul; x *= mul; x *= mul; x *= mul; x *= mul; x *= mul; x *= mul; x *= mul;
+#else
             __asm__ volatile (
                 "imulq %1, %0\n\timulq %1, %0\n\timulq %1, %0\n\timulq %1, %0\n\t"
                 "imulq %1, %0\n\timulq %1, %0\n\timulq %1, %0\n\timulq %1, %0\n\t"
@@ -215,6 +226,7 @@ double measure_live_mhz(int logical_cpu = -1) {
                 "imulq %1, %0\n\timulq %1, %0\n\timulq %1, %0\n\timulq %1, %0\n\t"
                 : "+r"(x) : "r"(mul)
             );
+#endif
         }
         QueryPerformanceCounter(&t1);
         double dt = static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(freq.QuadPart);
@@ -223,6 +235,7 @@ double measure_live_mhz(int logical_cpu = -1) {
             if (mhz > best && mhz <= 7500.0) best = mhz;
         }
     }
+    volatile uint64_t sink = x; (void)sink;
     SetThreadPriority(th, old_prio);
     if (prev_mask) SetThreadAffinityMask(th, prev_mask);
     return best;

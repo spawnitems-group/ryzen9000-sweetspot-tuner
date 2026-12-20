@@ -19,12 +19,12 @@ if errorlevel 1 goto fail
 if errorlevel 1 goto fail
 
 echo === 2/4 C++ engines ===
-where g++ >nul 2>&1
+call Build_Engines.bat
 if errorlevel 1 (
-    echo g++ not found - using the prebuilt engines shipped in this folder.
-) else (
-    call Build_Engines.bat
-    if errorlevel 1 goto fail
+    echo WARNING: C++ engine build failed or no compiler found.
+    if not exist zen5_smu_bridge.exe goto fail
+    if not exist zen5_stress.exe goto fail
+    goto fail
 )
 if not exist zen5_smu_bridge.exe goto fail
 if not exist zen5_stress.exe goto fail
@@ -39,7 +39,9 @@ echo === 3/4 PyInstaller (one-folder, no UPX) ===
 "%PY%" -m pip show pyinstaller >nul 2>&1 || "%PY%" -m pip install --quiet "pyinstaller>=6.10,<7"
 rem certifi = Mozilla root bundle for the downloads (Windows store alone misses newer roots, e.g. Let's Encrypt YR / Sectigo R46)
 "%PY%" -m pip show certifi >nul 2>&1 || "%PY%" -m pip install --quiet certifi
-"%PY%" -m PyInstaller --noconfirm --clean --onedir --noupx --windowed --uac-admin --version-file version_info.txt ^
+set "ICON_ARGS="
+if exist "assets\spawnitems.ico" set "ICON_ARGS=--icon assets\spawnitems.ico --add-data assets;assets"
+"%PY%" -m PyInstaller --noconfirm --clean --onedir --noupx --windowed --uac-admin --version-file version_info.txt %ICON_ARGS% ^
   --hidden-import i18n_de --hidden-import i18n_es --hidden-import i18n_fr --hidden-import i18n_pt ^
   --hidden-import certifi ^
   --hidden-import i18n_uk --hidden-import i18n_zh --hidden-import i18n_ja --hidden-import i18n_hi --hidden-import i18n_ar ^

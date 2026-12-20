@@ -60,6 +60,7 @@ for %%f in (zen5_smu_bridge.cpp zen5_pm_compat.h zen5_stress.cpp zen5_smu_bridge
 for %%f in (Build_Windows.bat Build_Engines.bat Publish_GitLab.bat Start_Tuner.bat Quick_Check.bat verify.ps1) do if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 if exist "docs\release_notes\RELEASE_NOTES_%NOTESVER%.md" copy /y "docs\release_notes\RELEASE_NOTES_%NOTESVER%.md" "Portable_Release\" >nul
 robocopy "tests" "Portable_Release\tests" *.py *.cpp /XD __pycache__ /NFL /NDL /NJH /NJS /NP >nul
+if exist "assets" robocopy "assets" "Portable_Release\assets" *.* /NFL /NDL /NJH /NJS /NP >nul
 robocopy "probe" "Portable_Release\probe" *.cpp *.bat *.md /NFL /NDL /NJH /NJS /NP >nul
 robocopy "alpha_test" "Portable_Release\alpha_test" *.bat *.md /NFL /NDL /NJH /NJS /NP >nul
 

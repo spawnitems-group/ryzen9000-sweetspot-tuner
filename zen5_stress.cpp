@@ -43,7 +43,15 @@
 #include <sched.h>
 #include <unistd.h>
 #endif
+#ifdef _MSC_VER
+#include <intrin.h>
+#define ZEN5_TARGET(x)
+#define ZEN5_TARGET_INLINE(x)
+#else
 #include <cpuid.h>
+#define ZEN5_TARGET(x) __attribute__((target(x)))
+#define ZEN5_TARGET_INLINE(x) __attribute__((target(x), always_inline))
+#endif
 #include <immintrin.h>
 
 #include <algorithm>
@@ -145,18 +153,34 @@ struct CpuFeatures {
 };
 
 inline uint64_t read_xcr0() {
+#ifdef _MSC_VER
+    return _xgetbv(0);
+#else
     uint32_t eax = 0, edx = 0;
     __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
     return (static_cast<uint64_t>(edx) << 32) | eax;
+#endif
 }
 
 inline CpuFeatures detect_features() {
     CpuFeatures f;
     unsigned a = 0, b = 0, c = 0, d = 0;
+#ifdef _MSC_VER
+    int r[4] = {0};
+    __cpuid(r, 0);
+    unsigned max_leaf = static_cast<unsigned>(r[0]);
+#else
     unsigned max_leaf = __get_cpuid_max(0, nullptr);
+#endif
     bool osxsave = false;
     if (max_leaf >= 1) {
+#ifdef _MSC_VER
+        __cpuidex(r, 1, 0);
+        a = static_cast<unsigned>(r[0]); b = static_cast<unsigned>(r[1]);
+        c = static_cast<unsigned>(r[2]); d = static_cast<unsigned>(r[3]);
+#else
         __cpuid_count(1, 0, a, b, c, d);
+#endif
         f.fma3 = (c & (1u << 12)) != 0;
         osxsave = (c & (1u << 27)) != 0;
     }
@@ -164,7 +188,13 @@ inline CpuFeatures detect_features() {
     bool os_avx = ((xcr0 & 0x06ULL) == 0x06ULL);
     bool os_avx512 = ((xcr0 & 0xE6ULL) == 0xE6ULL);
     if (max_leaf >= 7) {
+#ifdef _MSC_VER
+        __cpuidex(r, 7, 0);
+        a = static_cast<unsigned>(r[0]); b = static_cast<unsigned>(r[1]);
+        c = static_cast<unsigned>(r[2]); d = static_cast<unsigned>(r[3]);
+#else
         __cpuid_count(7, 0, a, b, c, d);
+#endif
         f.avx2 = os_avx && (b & (1u << 5));
         f.avx512f = os_avx512 && (b & (1u << 16));
         f.avx512dq = os_avx512 && (b & (1u << 17));
@@ -246,12 +276,19 @@ inline uint64_t double_bits(double v) {
 // measurement). 32 dependent IMULs per inner iteration = 96 core cycles.
 inline double measure_pinned_eff_mhz(int rounds = 3) {
     uint64_t x = 0x9E3779B97F4A7C15ULL;
-    const uint64_t m = 0xD1B54A32D192ED03ULL;  // odd -> x never collapses to 0
+    volatile uint64_t vm = 0xD1B54A32D192ED03ULL;  // odd -> x never collapses to 0; volatile prevents constant folding
+    const uint64_t m = vm;
     double best = 0.0;
     const int iters = 45000;  // 4.32 M cycles (~0.75 ms @ 5.8 GHz)
     for (int k = 0; k < rounds; ++k) {
         auto t0 = Clock::now();
         for (int i = 0; i < iters; ++i) {
+#ifdef _MSC_VER
+            x *= m; x *= m; x *= m; x *= m; x *= m; x *= m; x *= m; x *= m;
+            x *= m; x *= m; x *= m; x *= m; x *= m; x *= m; x *= m; x *= m;
+            x *= m; x *= m; x *= m; x *= m; x *= m; x *= m; x *= m; x *= m;
+            x *= m; x *= m; x *= m; x *= m; x *= m; x *= m; x *= m; x *= m;
+#else
             __asm__ volatile(
                 "imulq %1, %0\n\timulq %1, %0\n\timulq %1, %0\n\timulq %1, %0\n\t"
                 "imulq %1, %0\n\timulq %1, %0\n\timulq %1, %0\n\timulq %1, %0\n\t"
@@ -262,6 +299,7 @@ inline double measure_pinned_eff_mhz(int rounds = 3) {
                 "imulq %1, %0\n\timulq %1, %0\n\timulq %1, %0\n\timulq %1, %0\n\t"
                 "imulq %1, %0\n\timulq %1, %0\n\timulq %1, %0\n\timulq %1, %0\n\t"
                 : "+r"(x) : "r"(m));
+#endif
         }
         double dt = std::chrono::duration<double>(Clock::now() - t0).count();
         if (dt > 0.0) {
@@ -269,6 +307,7 @@ inline double measure_pinned_eff_mhz(int rounds = 3) {
             if (mhz > best && mhz <= 7500.0) best = mhz;
         }
     }
+    volatile uint64_t sink = x; (void)sink;
     return best;
 }
 
@@ -374,7 +413,7 @@ inline uint64_t kernel_l3_cache(uint64_t* buf, size_t n, uint64_t seed) {
 
 // 4. AVX2 + FMA3: 10 independent ymm chains, forward (+a*b) then backward (-a*b) per step = near-identity,
 //    plus per-step integer fold of the accumulator bits.
-__attribute__((target("avx2,fma")))
+ZEN5_TARGET("avx2,fma")
 inline uint64_t kernel_avx2_fma(const double* A, const double* B, size_t n, int repeats, uint64_t seed) {
     const double s0 = 1.0 + static_cast<double>(seed & 0xFF) * (1.0 / 1024.0);
     __m256d c0 = _mm256_set1_pd(s0 + 0.00), c1 = _mm256_set1_pd(s0 + 0.05), c2 = _mm256_set1_pd(s0 + 0.10);
@@ -421,7 +460,7 @@ inline uint64_t kernel_avx2_fma(const double* A, const double* B, size_t n, int 
 }
 
 // XOR-fold of 12 ZMM accumulators with 5 three-input vpternlogq (0x96 = a^b^c) + 1 xor.
-__attribute__((target("avx512f"), always_inline))
+ZEN5_TARGET_INLINE("avx512f")
 inline __m512i fold12(__m512d a, __m512d b, __m512d c, __m512d d, __m512d e, __m512d f,
                       __m512d g, __m512d h, __m512d i, __m512d j, __m512d k, __m512d l) {
     const __m512i t1 = _mm512_ternarylogic_epi64(_mm512_castpd_si512(a), _mm512_castpd_si512(b), _mm512_castpd_si512(c), 0x96);
@@ -433,7 +472,7 @@ inline __m512i fold12(__m512d a, __m512d b, __m512d c, __m512d d, __m512d e, __m
 
 // 5. AVX-512F: 12 independent zmm chains (24 FMAs per step, throughput-bound on both Zen 5 FMA pipes),
 //    4 stream loads per step from an L2-resident working set, per-step integer fold.
-__attribute__((target("avx512f,avx512dq,avx512vl,fma")))
+ZEN5_TARGET("avx512f,avx512dq,avx512vl,fma")
 inline uint64_t kernel_avx512_fma(const double* A, const double* B, size_t n, int repeats, uint64_t seed) {
     const double s0 = 1.0 + static_cast<double>(seed & 0xFF) * (1.0 / 1024.0);
     __m512d c0 = _mm512_set1_pd(s0 + 0.00), c1 = _mm512_set1_pd(s0 + 0.05), c2 = _mm512_set1_pd(s0 + 0.10);
@@ -488,7 +527,7 @@ inline uint64_t kernel_avx512_fma(const double* A, const double* B, size_t n, in
 //    Even rounds add A*B, odd rounds subtract it -> bounded and error-preserving; INT32 VNNI sums wrap
 //    (exact modular arithmetic) and never lose an error.
 constexpr int GEMM_K = 64, GEMM_M = 6, GEMM_N = 16;
-__attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,fma")))
+ZEN5_TARGET("avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,fma")
 inline uint64_t kernel_ai_gemm(const double* mat_a, const double* mat_b, const uint8_t* q_a, const int8_t* q_b,
                                int rounds, uint64_t seed) {
     const double s0 = 16.0 + static_cast<double>(seed & 0x3F) * (1.0 / 64.0);
@@ -574,6 +613,16 @@ inline uint64_t kernel_bigmul_int(const uint64_t* a_in, const uint64_t* b_in, ui
             const uint64_t ai = a_work[i];
             uint64_t carry = 0;
             for (size_t j = 0; j < BIG_LIMBS; ++j) {
+#ifdef _MSC_VER
+                uint64_t hi = 0;
+                uint64_t lo = _umul128(ai, b_in[j], &hi);
+                hi += _addcarry_u64(0, lo, prod[i + j], &lo);
+                hi += _addcarry_u64(0, lo, carry, &lo);
+                ZEN5_FAULT_U64(step, lo);
+                ++step;
+                prod[i + j] = lo;
+                carry = hi;
+#else
                 const unsigned __int128 p = static_cast<unsigned __int128>(ai) * b_in[j]
                                           + prod[i + j] + carry;
                 uint64_t lo = static_cast<uint64_t>(p);
@@ -581,6 +630,7 @@ inline uint64_t kernel_bigmul_int(const uint64_t* a_in, const uint64_t* b_in, ui
                 ++step;
                 prod[i + j] = lo;
                 carry = static_cast<uint64_t>(p >> 64);
+#endif
             }
             prod[i + BIG_LIMBS] += carry;
         }
@@ -599,7 +649,7 @@ inline uint64_t kernel_bigmul_int(const uint64_t* a_in, const uint64_t* b_in, ui
 // 8. VT3-inspired L2/L3/DRAM streaming vector butterfly + FMA + cross-lane permute + writeback verify.
 //    Pass 1 streams across the full multi-MB buffer (exceeding Zen 5's 1 MB L2) with 512-bit (or 256-bit)
 //    loads, cross-lane permutes, FMAs and stores; Pass 2 reads written lines back from L3/DRAM to verify.
-__attribute__((target("avx512f,avx512dq,avx512vl,fma")))
+ZEN5_TARGET("avx512f,avx512dq,avx512vl,fma")
 inline uint64_t kernel_vt3_stream_avx512(const double* src, double* dst, size_t n, uint64_t seed) {
     const size_t nblocks = n / 8;  // 8 doubles = 64 B = 1 cache line = 1 ZMM
     const size_t mask = nblocks - 1;
@@ -647,7 +697,7 @@ inline uint64_t kernel_vt3_stream_avx512(const double* src, double* dst, size_t 
     return h;
 }
 
-__attribute__((target("avx2,fma")))
+ZEN5_TARGET("avx2,fma")
 inline uint64_t kernel_vt3_stream_avx2(const double* src, double* dst, size_t n, uint64_t seed) {
     const size_t nblocks = n / 8;  // 8 doubles = 64 B = 1 cache line = 2 YMMs
     const size_t half = nblocks >> 1;
@@ -752,7 +802,7 @@ inline uint64_t kernel_sha3_keccak_scalar(int iters, uint64_t seed) {
     return h;
 }
 
-__attribute__((target("avx512f,avx512dq,avx512vl")))
+ZEN5_TARGET("avx512f,avx512dq,avx512vl")
 inline uint64_t kernel_sha3_keccak_avx512(int iters, uint64_t seed) {
     __m512i st[25];
     for (int i = 0; i < 25; ++i) {

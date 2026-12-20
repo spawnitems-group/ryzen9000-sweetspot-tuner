@@ -19,7 +19,8 @@ open(os.path.join(HERE, "version_info.txt"), "w", encoding="utf-8").write(f"""VS
       StringStruct('LegalCopyright', 'Copyright (c) 2026 Patrik Mozejko (SpawnItems) - MIT License'),
       StringStruct('OriginalFilename', 'Ryzen9000_SweetSpot_Tuner.exe'),
       StringStruct('ProductName', 'Ryzen 9000 Sweet-Spot Tuner'),
-      StringStruct('ProductVersion', '{ver}')])]),
+      StringStruct('ProductVersion', '{ver}'),
+      StringStruct('Comments', 'Open source: https://gitlab.com/spawnitems-group/ryzen9000-sweetspot-tuner')])]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ]
 )

@@ -17,7 +17,7 @@
 using namespace zen5;
 
 // ---- v0.2 AVX-512 kernel (verbatim logic, only fault hook added) --------------------------------------
-__attribute__((target("avx512f,avx512dq,avx512vl,fma")))
+ZEN5_TARGET("avx512f,avx512dq,avx512vl,fma")
 static uint64_t old_kernel_avx512_fma(const double* a_arr, const double* b_arr, size_t n, int repeats, uint64_t seed) {
     __m512d v0 = _mm512_set1_pd(1.0 + static_cast<double>(seed & 0xFF) * 1e-6);
     __m512d v1 = _mm512_set1_pd(0.70710678);
