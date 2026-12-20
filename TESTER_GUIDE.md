@@ -1,4 +1,4 @@
-# Tester Guide – Ryzen 9000 Sweet-Spot Tuner v1.1.6-alpha (Ryzen 9 9950X)
+# Tester Guide – Ryzen 9000 Sweet-Spot Tuner v1.1.7-alpha (Ryzen 9 9950X)
 
 Thanks for testing! It happens in **two steps**, plus a 3-minute check of the auto-resume:
 
@@ -22,7 +22,7 @@ Supported CPU in v1.1: **Ryzen 9 9950X** (non-X3D). Other Ryzen 9000 models, inc
 
 ## Setup (once)
 
-1. Extract `Ryzen9000-SweetSpot-Tuner-v1.1.6-alpha-windows.zip` to e.g. `C:\Tools\Ryzen9000Tuner` (no special characters in the path).
+1. Extract `Ryzen9000-SweetSpot-Tuner-v1.1.7-alpha-windows.zip` to e.g. `C:\Tools\Ryzen9000Tuner` (no special characters in the path).
 2. Double-click **`Start_Tuner.bat`** and confirm the Administrator prompt.
 3. Click **Stress Pack & PawnIO → Set up …** and install **PawnIO + RyzenSMU.bin** (required), **Prime95** and **y-cruncher** (strongly recommended). All come from the official sources.
 
@@ -34,8 +34,8 @@ Supported CPU in v1.1: **Ryzen 9 9950X** (non-X3D). Other Ryzen 9000 models, inc
 
 ## Step A – Quick check (~15 min, changes nothing)
 
-1. Double-click **`Quick_Check.bat`** (Administrator). It runs: engine version, self-test, AVX-512 on core 0 (CCD0) and core 8 (CCD1), bridge info. Everything is written to **`quick_check_report.txt`**.
-   * The last line says `RESULT: all checks ok` or `RESULT: at least one check FAILED`.
+1. Double-click **`Quick_Check.bat`** (Administrator). It runs: engine version, self-test, AVX-512 on core 0 (CCD0) and core 8 (CCD1), AVX-512 SHA-3 Keccak on core 0, and bridge/PawnIO info. Everything is written to **`quick_check_report.txt`**.
+   * The last line says `RESULT: all checks ok`, warns if PawnIO / `RyzenSMU.bin` is not set up yet, or says `RESULT: at least one check FAILED`.
 2. In the app: **Stability check → Current BIOS/Active → 10 min → Start**. This puts your own hand-tuned CO values through the new engine without changing them. If it finds an error, that is useful data, not a problem.
 
 **Gate:** if `quick_check_report.txt` says FAILED, or the bridge shows an error, **stop here** and post the file. Otherwise go straight on to step B (the result of the stability check does not block step B, because tuning starts from CO 0 anyway).

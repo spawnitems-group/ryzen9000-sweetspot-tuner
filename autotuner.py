@@ -28,7 +28,7 @@ APPLY_PS1 = os.path.join(WORK_DIR, "apply_sweetspot.ps1")
 APPLY_BAT = os.path.join(WORK_DIR, "apply_sweetspot.bat")
 TASK_NAME = "SpawnItems_Ryzen9000_SweetSpot_Apply"
 REPORT_FILE = os.path.join(WORK_DIR, "zen5_tuning_report.json")
-APP_VERSION = "1.1.6-alpha"
+APP_VERSION = "1.1.7-alpha"
 
 
 class KeepAwake:
@@ -279,9 +279,10 @@ def install_autostart(res, work_dir=WORK_DIR):
         "fw": res.get("fw"),
     })
 
-    ps1 = r"""# SpawnItems Ryzen 9000 Sweet-Spot - silent logon / sleep-resume applier (v1.1.6)
+    ps1 = r"""# SpawnItems Ryzen 9000 Sweet-Spot - silent logon / sleep-resume applier (v1.1.7)
 # Safety model (SMU values are volatile: after ANY reboot the BIOS values are active again):
 #  0) Firmware guard: SMU/PM-table version or BIOS CO changed -> apply NOTHING and pause auto-apply.
+#     Retries --info up to 3x (5 s) if PawnIO is still starting after cold boot; never disables on driver-not-ready.
 #  1) Crash canary: if the previous apply did not finish (crash within 20 s of applying), this boot applies
 #     NOTHING and all cores are backed off by +1 for the next boot. 3 canary hits -> auto-apply disabled.
 #  2) WHEA 18/19/46 since last apply -> the attributed core is backed off by +2.
@@ -302,27 +303,35 @@ if ($data.disabled) { Log "auto-apply disabled (re-validate in the app)"; exit 0
 if ($null -eq $data.field_backoffs) { $data | Add-Member -NotePropertyName field_backoffs -NotePropertyValue 0 -Force }
 if ($null -eq $data.crash_count) { $data | Add-Member -NotePropertyName crash_count -NotePropertyValue 0 -Force }
 
-# 0) Firmware guard (v1.1.4+): tuned CO values belong to one BIOS/AGESA. After a BIOS update (SMU or PM-table
-#    version changed) or a changed BIOS Curve Optimizer, apply NOTHING and ask for a re-validation in the app.
+# 0) Firmware guard (v1.1.4+, cold-boot hardened v1.1.7): tuned CO values belong to one BIOS/AGESA.
+#    Wait up to 3x (5 s) for PawnIO to become ready on cold boot so a transient 0x00000000 SMU version
+#    can NEVER falsely trigger a BIOS-update lockout.
 if ($data.fw) {
     $fw = $null
-    try { $fw = ((& $bridge --info) | Out-String) | ConvertFrom-Json } catch {}
-    if ($fw -and $fw.ok) {
-        $why = @()
-        if ($data.fw.smu_version -and $fw.smu_version -and $fw.smu_version -ne $data.fw.smu_version) { $why += ("SMU " + $data.fw.smu_version + " -> " + $fw.smu_version) }
-        if ($data.fw.pm_version -and $fw.pm_version -and $fw.pm_version -ne $data.fw.pm_version) { $why += ("PM table " + $data.fw.pm_version + " -> " + $fw.pm_version) }
-        if ($fw.co_readback_ok -and $data.bios_co_snapshot -and $fw.bios_co) {
-            $live = ($fw.bios_co -join ','); $snap = ($data.bios_co_snapshot -join ','); $applied = ($data.co -join ',')
-            if ($live -ne $snap -and $live -ne $applied) { $why += ("BIOS Curve Optimizer changed (" + $live + ")") }
-        }
-        if ($why.Count -gt 0) {
-            $data | Add-Member -NotePropertyName disabled -NotePropertyValue $true -Force
-            $data | Add-Member -NotePropertyName disabled_reason -NotePropertyValue 'firmware_changed' -Force
-            $data | Add-Member -NotePropertyName firmware_change -NotePropertyValue ($why -join '; ') -Force
-            Save $data
-            Log ("BIOS change detected -> nothing applied, auto-apply paused until re-validated: " + ($why -join '; '))
-            exit 0
-        }
+    for ($try = 1; $try -le 3; $try++) {
+        $fw = $null
+        try { $fw = ((& $bridge --info) | Out-String) | ConvertFrom-Json } catch {}
+        if ($fw -and $fw.ok -and $fw.pawnio_ready -eq $true) { break }
+        if ($try -lt 3) { Start-Sleep -Seconds 5 }
+    }
+    if (-not ($fw -and $fw.ok -and $fw.pawnio_ready -eq $true)) {
+        Log "WARN: PawnIO not ready after 3 attempts during firmware check - skipping apply for this boot"
+        exit 0
+    }
+    $why = @()
+    if ($data.fw.smu_version -and $fw.smu_version -and $fw.smu_version -ne '0x00000000' -and $fw.smu_version -ne $data.fw.smu_version) { $why += ("SMU " + $data.fw.smu_version + " -> " + $fw.smu_version) }
+    if ($data.fw.pm_version -and $fw.pm_version -and $fw.pm_version -ne '0x000000' -and $fw.pm_version -ne $data.fw.pm_version) { $why += ("PM table " + $data.fw.pm_version + " -> " + $fw.pm_version) }
+    if ($fw.co_readback_ok -and $data.bios_co_snapshot -and $fw.bios_co) {
+        $live = ($fw.bios_co -join ','); $snap = ($data.bios_co_snapshot -join ','); $applied = ($data.co -join ',')
+        if ($live -ne $snap -and $live -ne $applied) { $why += ("BIOS Curve Optimizer changed (" + $live + ")") }
+    }
+    if ($why.Count -gt 0) {
+        $data | Add-Member -NotePropertyName disabled -NotePropertyValue $true -Force
+        $data | Add-Member -NotePropertyName disabled_reason -NotePropertyValue 'firmware_changed' -Force
+        $data | Add-Member -NotePropertyName firmware_change -NotePropertyValue ($why -join '; ') -Force
+        Save $data
+        Log ("BIOS change detected -> nothing applied, auto-apply paused until re-validated: " + ($why -join '; '))
+        exit 0
     }
 }
 
@@ -1007,14 +1016,22 @@ class AutoTuner:
         self.log(f"=== Zen 5 Stability Check ({mode}, {minutes} min) ===")
 
         self.limits_writable = bool(info.get("pm_layout_known", False))
-        st_now = self.status(fast=False) or {}
+        pawnio_ok = bool(info.get("pawnio_ready", False))
+        if not pawnio_ok and mode != "current":
+            raise RuntimeError(
+                info.get("pawnio_error")
+                or "PawnIO / RyzenSMU.bin is not set up yet (open Stress Pack & PawnIO -> Set up)."
+            )
+
+        st_now = self.status(fast=False) or {} if pawnio_ok else {}
         prev_limits = (
             int(round(float(st_now.get("ppt_limit_w") or 230))),
             int(round(float(st_now.get("tdc_limit_a") or 160))),
             int(round(float(st_now.get("edc_limit_a") or 225))),
         )
-        rb = self._daemon.request("get_co", fallback_args=["--get-co"])
-        prev_co = [int(x) for x in rb["co"]] if (rb.get("ok") and isinstance(rb.get("co"), list)) else [0] * n_cores
+        rb = self._daemon.request("get_co", fallback_args=["--get-co"]) if pawnio_ok else {}
+        co_known = bool(rb.get("ok") and isinstance(rb.get("co"), list))
+        prev_co = [int(x) for x in rb["co"]] if co_known else [0] * n_cores
 
         target_co = [0] * n_cores
         target_lim = smart_engine.STOCK_LIMITS
@@ -1034,10 +1051,16 @@ class AutoTuner:
             target_co = list(custom_co or [0] * n_cores)
             target_lim = tuple(custom_limits or prev_limits)
 
-        self.apply_co_all(target_co)
-        if self.limits_writable:
-            self.set_limits(*target_lim)
-        self.log(f"[CHECK] Testing CO {target_co} | {target_lim[0]}W / {target_lim[1]}A / {target_lim[2]}A ...")
+        if pawnio_ok and mode != "current":
+            self.apply_co_all(target_co)
+            if self.limits_writable:
+                self.set_limits(*target_lim)
+        if not pawnio_ok:
+            self.log("[CHECK] PawnIO not ready -> testing active BIOS/hardware state as-is (CO & limits unreadable).")
+        elif not co_known and mode == "current":
+            self.log(f"[CHECK] Testing active BIOS/hardware state as-is (CO readback unavailable) | {target_lim[0]}W / {target_lim[1]}A / {target_lim[2]}A ...")
+        else:
+            self.log(f"[CHECK] Testing CO {target_co} | {target_lim[0]}W / {target_lim[1]}A / {target_lim[2]}A ...")
 
         total_s = max(60, int(minutes) * 60)
         # Per-core work dominates (CO instability is a per-core, light-load problem): 70 % per core,
@@ -1077,12 +1100,15 @@ class AutoTuner:
                 self.core_update({"id": c, "ccd": 0 if c < 8 else 1, "co": target_co[c], "status": "done"})
 
             if ok:
+                self.log(f"[CHECK] Per-core boost_trap + sha3_keccak + full passed on all {n_cores} cores.")
                 self.progress(0.76, "hardening", max(0, total_s - int(time.time() - t0)))
                 r_hop = self.run_stress(mode="core_hop", core=-1, seconds=hop_s)
                 if not r_hop.get("ok"):
                     ok, why = False, f"Cross-CCD Core-Hopping failed: {r_hop.get('failed_stage') or r_hop.get('reason')}"
                 elif self.check_whea_since(t0):
                     ok, why = False, self.check_whea_since(t0)[0]["summary"]
+                else:
+                    self.log(f"[CHECK] Cross-CCD Core-Hopping passed ({r_hop.get('cycles', 0)} cycles, 0 errors).")
 
             if ok:
                 self.progress(0.88, "hardening", max(0, total_s - int(time.time() - t0)))
@@ -1094,29 +1120,39 @@ class AutoTuner:
                     ok, why = False, f"All-core AVX-512 check failed: {r_all.get('failed_stage') or r_all.get('reason')}"
                 elif self.check_whea_since(t0):
                     ok, why = False, self.check_whea_since(t0)[0]["summary"]
+                else:
+                    self.log(f"[CHECK] All-core AVX-512 soak passed ({r_all.get('cycles', 0)} cycles, 0 errors).")
         finally:
             awake.__exit__(None, None, None)
-            if mode in ("tuned", "current") and ok:
-                self.apply_co_all(target_co)
-                if self.limits_writable:
-                    self.set_limits(*target_lim)
-            else:
-                self.apply_co_all(prev_co)
-                if self.limits_writable:
-                    self.set_limits(*prev_limits)
+            if pawnio_ok and mode != "current":
+                if mode == "tuned" and ok:
+                    self.apply_co_all(target_co)
+                    if self.limits_writable:
+                        self.set_limits(*target_lim)
+                else:
+                    self.apply_co_all(prev_co)
+                    if self.limits_writable:
+                        self.set_limits(*prev_limits)
 
+        elapsed_min = round((time.time() - t0) / 60.0, 1)
+        if ok is True:
+            self.log(f"=== CHECK PASS ({elapsed_min:.1f} min, max {max_temp:.1f} °C, 0 errors, 0 WHEA) ===")
+        elif ok is None:
+            self.log(f"=== CHECK STOPPED ({why}, {elapsed_min:.1f} min) ===")
+        else:
+            self.log(f"=== CHECK FAIL ({why}, max {max_temp:.1f} °C, {elapsed_min:.1f} min) ===")
         self.progress(1.0 if ok else 0.0, "completed" if ok else "baseline", 0)
         self.result_plain = {
             "ok": ok, "check": True, "mode": mode, "minutes": minutes,
-            "co": target_co,
-            "limits": {"ppt_w": target_lim[0], "tdc_a": target_lim[1], "edc_a": target_lim[2]},
+            "co": target_co if (pawnio_ok and co_known) else None,
+            "limits": {"ppt_w": target_lim[0], "tdc_a": target_lim[1], "edc_a": target_lim[2]} if pawnio_ok else None,
             "max_temp": round(max_temp, 1), "why": why,
         }
         return self.result_plain
 
     def keep_checked_values(self):
         r = self.result_plain
-        if not r or not r.get("ok"):
+        if not r or not r.get("ok") or not r.get("co") or not r.get("limits"):
             return False
         self.apply_co_all(r["co"])
         lim = r["limits"]

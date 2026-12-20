@@ -302,7 +302,62 @@ def main():
         finally:
             pf._windows_processes = orig_wp
 
-        # Real Windows PowerShell 5.1 end-to-end test of apply_sweetspot.ps1 (BIOS update guard, canary, WHEA, retry)
+        # Standalone run_check() PawnIO guard & result logging (PDX-Enigma 09:22 report)
+        print("\n[Standalone stability check (run_check)]")
+        logs_rc = []
+        tuner_rc = at.AutoTuner(log_cb=logs_rc.append)
+        tuner_rc.run_stress = lambda **kw: {"ok": True, "cycles": 100, "gops": 50.0}
+        tuner_rc.check_whea_since = lambda t0: []
+        tuner_rc.apply_co_all = lambda v: (_ for _ in ()).throw(AssertionError("must not write SMU without PawnIO"))
+        at.detect_cpu_info = lambda: {"is_supported": True, "physical_cores": 2, "smt_stride": 2, "pawnio_ready": False, "pm_layout_known": False, "pawnio_error": "RyzenSMU.bin missing"}
+        rc_res = tuner_rc.run_check(mode="current", minutes=1)
+        check("run_check(current) without PawnIO warns, logs CHECK PASS & never writes fake CO [0..]",
+              rc_res.get("ok") is True and rc_res.get("co") is None
+              and any("PawnIO not ready" in x for x in logs_rc)
+              and any("CHECK PASS" in x for x in logs_rc), logs_rc)
+        blocked_stock = False
+        try:
+            tuner_rc.run_check(mode="stock", minutes=1)
+        except RuntimeError:
+            blocked_stock = True
+        check("run_check(stock) without PawnIO refuses with clear RuntimeError", blocked_stock)
+        at.detect_cpu_info = lambda: {"smu_version": "0x00625400", "pm_version": "0x620205", "bridge_version": "1.2.1"}
+
+        # Phase 4 smart knee & noise tie-breaker test (PDX-Enigma v1.1.6 replay: 260W noise vs 230W, knee at 215/220W)
+        print("\n[Phase 4 smart knee & noise tie-breaker]")
+        p4_dir = tempfile.mkdtemp(prefix="zen5_p4_")
+        try:
+            eng4 = engine(p4_dir)
+            eng4.limits_writable = True
+            tested_ppts = []
+            curve = {
+                260: (2351.5, 5311.0, 210.2, 84.5),
+                250: (2334.3, 5290.0, 211.2, 86.9),
+                230: (2352.9, 5314.0, 210.6, 84.8),
+                220: (2335.0, 5280.0, 198.0, 79.5),
+                215: (2322.0, 5255.0, 193.0, 77.8),
+                210: (2305.0, 5230.0, 189.0, 76.8),
+                205: (2281.3, 5195.0, 184.3, 75.5),
+                185: (2198.8, 5043.0, 162.4, 67.4),
+                165: (2126.3, 4837.0, 141.9, 59.8),
+                145: (2024.3, 4686.0, 131.6, 56.6),
+            }
+            def fake_bench(seconds=4.0, threads=None, smt=True):
+                ppt = eng4.active_limits[0]
+                if threads is None:
+                    tested_ppts.append(ppt)
+                g, mhz, w, t = curve.get(ppt, (2300.0, 5200.0, float(ppt) * 0.9, 78.0))
+                return {"ok": True, "gops": g, "eff_mhz": mhz, "avg_w": w, "max_temp": t, "avg_temp": t - 1.0, "avg_v": 1.1}
+            eng4._measure_allcore_bench = fake_bench
+            eng4._power_optimizer_body()
+            check("4B brackets real knee (210-220W) and skips wasted 250W",
+                  220 in tested_ppts and 250 not in tested_ppts, tested_ppts)
+            check("4B selects tight knee PPT (210-220W) instead of unconstrained 260W",
+                  210 <= eng4.active_limits[0] <= 220, eng4.active_limits)
+        finally:
+            shutil.rmtree(p4_dir, ignore_errors=True)
+
+        # Real Windows PowerShell 5.1 end-to-end test of apply_sweetspot.ps1 (BIOS update guard, cold-boot, canary, WHEA, retry)
         if os.name == "nt":
             import subprocess
             print("\n[Windows PowerShell 5.1 applier end-to-end]")
@@ -314,9 +369,10 @@ def main():
             log_file = os.path.join(fw_dir, "apply_log.txt")
             calls_file = os.path.join(fw_dir, "calls.txt")
 
-            def run_ps(info_json, whea_json='{"ok":true,"whea":[]}', set_co_lines='echo {"ok":true}'):
+            def run_ps(info_json, whea_json='{"ok":true,"whea":[]}', set_co_lines='echo {"ok":true}', info_lines=None):
                 if os.path.exists(calls_file):
                     os.remove(calls_file)
+                info_block = info_lines if info_lines is not None else f"echo {info_json}"
                 bat = (
                     "@echo off\n"
                     f"echo %*>>\"{calls_file}\"\n"
@@ -326,7 +382,7 @@ def main():
                     "echo {\"ok\":true}\n"
                     "exit /b 0\n"
                     ":info\n"
-                    f"echo {info_json}\n"
+                    f"{info_block}\n"
                     "exit /b 0\n"
                     ":whea\n"
                     f"echo {whea_json}\n"
@@ -351,9 +407,12 @@ def main():
                 "last_apply": datetime.datetime.now().isoformat(),
                 "fw": {"smu_version": "0x00625400", "pm_version": "0x620205", "bridge_version": "1.2.1"},
             }
+            ok_info = '{"ok":true,"pawnio_ready":true,"smu_version":"0x00625400","pm_version":"0x620205","co_readback_ok":true,"bios_co":[-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5]}'
+            cold_info = '{"ok":true,"pawnio_ready":false,"smu_version":"0x00000000","pm_version":"0x000000","co_readback_ok":false,"bios_co":[]}'
+
             # 1) SMU version changed -> must NOT apply, must pause with firmware_changed
             se.atomic_write_json(at.VALUES_FILE, dict(base_vals))
-            v1, c1 = run_ps('{"ok":true,"smu_version":"0x00625500","pm_version":"0x620205","co_readback_ok":true,"bios_co":[-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5]}')
+            v1, c1 = run_ps('{"ok":true,"pawnio_ready":true,"smu_version":"0x00625500","pm_version":"0x620205","co_readback_ok":true,"bios_co":[-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5]}')
             check("PS1 BIOS update guard pauses & does not write SMU",
                   v1.get("disabled") is True and v1.get("disabled_reason") == "firmware_changed" and "--set-co-all" not in c1, (v1.get("disabled_reason"), c1))
 
@@ -361,29 +420,40 @@ def main():
             se.atomic_write_json(at.VALUES_FILE, dict(base_vals))
             canary_p = os.path.join(fw_dir, ".apply_canary")
             open(canary_p, "w", encoding="ascii").write("2026-12-13T00:00:00")
-            v2, c2 = run_ps('{"ok":true,"smu_version":"0x00625400","pm_version":"0x620205","co_readback_ok":true,"bios_co":[-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5]}')
+            v2, c2 = run_ps(ok_info)
             check("PS1 crash canary backs off all cores +1 & skips apply",
                   v2["co"] == [-9] * 16 and not os.path.exists(canary_p) and "--set-co-all" not in c2, (v2["co"][:2], c2))
 
             # 3) WHEA on Core 5 -> backs off ONLY Core 5 by +2 and applies
             se.atomic_write_json(at.VALUES_FILE, dict(base_vals))
             v3, c3 = run_ps(
-                '{"ok":true,"smu_version":"0x00625400","pm_version":"0x620205","co_readback_ok":true,"bios_co":[-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5]}',
+                ok_info,
                 whea_json='{"ok":true,"whea":[{"id":18,"core":5,"summary":"WHEA ID 18 Core 5"}]}',
             )
             check("PS1 WHEA self-heals Core 5 (+2 -> -8) and applies",
                   v3["co"][5] == -8 and v3["co"][0] == -10 and "--set-co-all" in c3 and not os.path.exists(canary_p), (v3["co"][:6], c3))
 
-            # 4) Cold-boot PawnIO retry: fail 1st try, succeed 2nd try
+            # 4) Cold-boot PawnIO retry on --set-co-all: fail 1st try, succeed 2nd try
             se.atomic_write_json(at.VALUES_FILE, dict(base_vals))
             flag_f = os.path.join(fw_dir, "retry.flag")
             retry_script = f'if exist "{flag_f}" goto ok2\necho 1>"{flag_f}"\necho {{"ok":false,"error":"pawnio_open failed"}}\nexit /b 0\n:ok2\necho {{"ok":true}}'
-            v4, c4 = run_ps(
-                '{"ok":true,"smu_version":"0x00625400","pm_version":"0x620205","co_readback_ok":true,"bios_co":[-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5,-5]}',
-                set_co_lines=retry_script,
-            )
+            v4, c4 = run_ps(ok_info, set_co_lines=retry_script)
             check("PS1 retries cold-boot PawnIO failure and succeeds on try 2",
                   c4.count("--set-co-all") == 2 and not os.path.exists(canary_p) and os.path.isfile(log_file), c4)
+
+            # 5) Cold-boot PawnIO not ready on --info try 1 (0x00000000) -> retries, does NOT trigger false BIOS-update lockout!
+            se.atomic_write_json(at.VALUES_FILE, dict(base_vals))
+            info_flag = os.path.join(fw_dir, "info_retry.flag")
+            info_retry = f'if exist "{info_flag}" goto iok2\necho 1>"{info_flag}"\necho {cold_info}\nexit /b 0\n:iok2\necho {ok_info}'
+            v5, c5 = run_ps("", info_lines=info_retry)
+            check("PS1 cold-boot --info 0x00000000 retries & does not lock out",
+                  not v5.get("disabled") and c5.count("--info") == 2 and "--set-co-all" in c5, (v5.get("disabled"), c5))
+
+            # 6) PawnIO persistently not ready on --info (3x) -> skips apply cleanly, NEVER sets disabled=true
+            se.atomic_write_json(at.VALUES_FILE, dict(base_vals))
+            v6, c6 = run_ps(cold_info)
+            check("PS1 persistent PawnIO-not-ready skips without permanent lockout",
+                  not v6.get("disabled") and c6.count("--info") == 3 and "--set-co-all" not in c6, (v6.get("disabled"), c6))
     finally:
         at.VALUES_FILE, at.APPLY_PS1, at.APPLY_BAT, at.detect_cpu_info = sv
         shutil.rmtree(fw_dir, ignore_errors=True)

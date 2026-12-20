@@ -45,7 +45,7 @@ CO_FLOOR_HARD = -50
 CO_CEIL_HARD = 0
 STOCK_LIMITS = CPU_PROFILES[DEFAULT_MODEL]["stock_limits"]
 
-ENGINE_VERSION = "1.1.5"
+ENGINE_VERSION = "1.1.6"
 
 # ------------------------------------------------------------------------------------------------------
 # Presets. Durations are seconds. Design (v1.1.0, see CHANGELOG.md):
@@ -449,7 +449,7 @@ class SmartEngine:
         r = self.profile.get("resume") if isinstance(self.profile.get("resume"), dict) else None
         fresh = {"sig": self._resume_sig(), "ts": datetime.datetime.now().isoformat(), "baseline": None,
                  "edges": {}, "search": {}, "co_now": {}, "power": None, "validated": {}, "validated_s": {},
-                 "backoffs": {}, "allcore_backoff": 0}
+                 "backoffs": {}, "allcore_backoff": 0, "prior_s": 0.0}
         ok = False
         if r and r.get("sig") == fresh["sig"]:
             try:
@@ -458,10 +458,16 @@ class SmartEngine:
             except (KeyError, ValueError, TypeError):
                 ok = False
         self.resume = dict(fresh, **r) if ok else fresh
+        self._prior_s_at_start = float(self.resume.get("prior_s") or 0.0)
+        self._session_saved_ts = time.time()
         self.resumed = ok and bool(self.resume.get("edges") or self.resume.get("baseline"))
         self.profile["resume"] = self.resume
 
     def _resume_store(self, key, core=None, value=None):
+        now = time.time()
+        delta = max(0.0, now - getattr(self, "_session_saved_ts", now))
+        self.resume["prior_s"] = round(float(self.resume.get("prior_s") or 0.0) + delta, 1)
+        self._session_saved_ts = now
         if core is None:
             self.resume[key] = value
         else:
@@ -682,6 +688,7 @@ class SmartEngine:
                         return {"ok": False, "kind": "hard", "blamed_core": core_id, "reason": f"C{core_id} @ {co_val}: {whea_yc[0]['summary']}"}
 
                 t_d = time.time()
+                r_sh = None
                 if self.pcfg.get("edge_sha3_s", 0) > 0:
                     r_sh = self.hw.run_stress(mode="sha3_keccak", core=core_id, seconds=self.pcfg["edge_sha3_s"], smt=False)
                     if r_sh.get("aborted") or self._aborted():
@@ -702,6 +709,12 @@ class SmartEngine:
                 if whea_d:
                     self.whea_events.extend(whea_d)
                     return {"ok": False, "kind": "hard", "blamed_core": core_id, "reason": f"C{core_id} @ {co_val}: {whea_d[0]['summary']}"}
+                parts = []
+                if r_sh is not None:
+                    parts.append(f"sha3 {float(r_sh.get('gops') or 0.0):.1f}")
+                parts.append(f"trans {int(r_c6.get('cycles') or 0)}c")
+                parts.append(f"ai {float(r_ai.get('gops') or 0.0):.1f}")
+                self.hw.log(f"   [zen5_stress C{core_id}] PASS ({', '.join(parts)} GOPS, 0 errors)")
 
                 if self.use_prime95:
                     t_p = time.time()
@@ -1151,9 +1164,13 @@ class SmartEngine:
                     self.pcfg["edge_ext_mode"] == "all"
                     or (self.pcfg["edge_ext_mode"] == "risk" and (self.core_tier[c] in ("Gold", "Bronze") or pred > -20))
                 )
-                # Always approach each individual core from the safe side (never start deeper than -15 or below pred+8),
-                # because Zen 5 per-core walls vary independently of CPPC (e.g. C4=-50 next to C5=-26 on 9950X).
-                safe_start = max(-15, min(-10, pred + 8))
+                # Always approach each individual core from the safe side (never deeper than -15 unless the core's
+                # own proven BIOS CO AND the CCD's predicted edge are both well below -15, staying >= +6 above BIOS CO).
+                bios_c = min(0, int(self.bios_co[c]))
+                safe_cap = -15
+                if bios_c <= -22 and pred <= bios_c:
+                    safe_cap = max(-24, bios_c + 6)
+                safe_start = max(safe_cap, min(-10, pred + 8))
                 edge, kind, safe = self._search_core(c, safe_start, do_deep, ccd_ranks)
                 if kind == "aborted":
                     return
@@ -1250,18 +1267,43 @@ class SmartEngine:
                 return r["gops"] / w
             return (r["gops"] ** 2) / w  # energy-delay product (EDP)
 
+        def _pick_best(cands):
+            top_s = max(_score(r) for r in cands)
+            if obj == "perf":
+                return max(cands, key=_score)
+            # Noise-aware tie-breaker (v1.1.7): within 0.8 % of best EDP/efficiency score, prefer the tighter
+            # (lower) PPT limit so an unconstrained 260 W never beats 230 W on 0.4 W measurement jitter.
+            near = [r for r in cands if _score(r) >= top_s * 0.992]
+            return min(near, key=lambda r: (r["limits"][0], -_score(r)))
+
         eligible = [r for r in results if r["gops"] >= peak_gops * (1.0 - max_loss)]
         if not eligible:
             eligible = [max(results, key=lambda r: r["gops"])]
-        best = max(eligible, key=_score)
+        best = _pick_best(eligible)
         bp, bt, be = best["limits"]
 
-        # Stage 4B: ±10 W fine bracket around knee (for Balanced / Quiet & cool)
+        # Stage 4B: fine bracket around the REAL power knee (for Balanced / Quiet & cool)
         lo_p, hi_p = self.gcfg["ppt_bounds"]
         if obj != "perf":
+            fine_ppts = []
+            unconstrained = bool(best.get("avg_w") and best["avg_w"] < bp - 12.0)
+            low_el = min(r["limits"][0] for r in eligible)
+            inel_below = [r["limits"][0] for r in results if r["limits"][0] < low_el and r not in eligible]
+            if unconstrained and inel_below:
+                # Real knee sits between highest ineligible PPT (e.g. 205 W) and actual peak draw + 10 W (e.g. 220 W).
+                hi_inel = max(inel_below)
+                actual_ceil = int(round((best["avg_w"] + 10.0) / 5.0)) * 5
+                knee_hi = min(low_el - 5, max(hi_inel + 5, actual_ceil))
+                knee_mid = int(round(((hi_inel + knee_hi) / 2.0) / 5.0)) * 5
+                for fp in (knee_mid, knee_hi):
+                    if hi_inel < fp < low_el and fp not in fine_ppts:
+                        fine_ppts.append(fp)
+            if not fine_ppts:
+                deltas = (-10,) if unconstrained else (-10, +10)
+                for dp in deltas:
+                    fine_ppts.append(bp + dp)
             fine_cands = []
-            for dp in (-10, +10):
-                fp = bp + dp
+            for fp in fine_ppts:
                 if lo_p <= fp <= hi_p and all(r["limits"][0] != fp for r in results):
                     ft = min(self.max_limits[1], max(85, int(round(fp * 0.72))))
                     fe = min(self.max_limits[2], max(135, int(round(fp * 1.03))))
@@ -1278,7 +1320,7 @@ class SmartEngine:
                     self.hw.log(f"   [4B] Fine {fp} W -> {m['gops']:.1f} GOPS | {m['avg_w']:.1f} W | {m['max_temp']:.1f} °C")
             peak_gops = max(r["gops"] for r in results)
             eligible = [r for r in results if r["gops"] >= peak_gops * (1.0 - max_loss)] or [best]
-            best = max(eligible, key=_score)
+            best = _pick_best(eligible)
             bp, bt, be = best["limits"]
 
         # Stage 4C: Gaming-EDC Headroom Check (8-thread CCD0 gaming burst!)
@@ -1339,10 +1381,15 @@ class SmartEngine:
         self._save_profile(in_flight={"core": c, "co": co_val, "mode": "validation"})
         self.hw.core_update({"id": c, "ccd": self.core_to_ccd.get(c, 0), "co": co_val, "status": "testing"})
         spent = 0.0
+        native_parts = []
+        native_logged = False
         try:
             for mode, secs in self._validation_sequence():
                 if self._aborted():
                     return None, "aborted", spent
+                if mode in ("ycruncher", "prime95") and native_parts and not native_logged:
+                    self.hw.log(f"   [zen5_stress C{c}] PASS ({', '.join(native_parts)}, 0 errors)")
+                    native_logged = True
                 t0 = time.time()
                 if mode == "prime95":
                     r = self.hw.run_prime95(c, secs) if self.use_prime95 else {"ok": True, "skipped": True}
@@ -1369,6 +1416,12 @@ class SmartEngine:
                     return False, f"{mode}: {whea[0]['summary']}", spent
                 if not r.get("ok"):
                     return False, f"{mode}: {r.get('failed_stage') or r.get('reason') or 'error'}", spent
+                if mode not in ("ycruncher", "prime95"):
+                    g = float(r.get("gops") or 0.0)
+                    short_m = {"boost_trap": "boost", "sha3_keccak": "sha3", "transients": "trans", "ai_gemm": "ai"}.get(mode, mode)
+                    native_parts.append(f"{short_m} {g:.1f}" if g > 0 else f"{short_m} {int(r.get('cycles') or 0)}c")
+            if native_parts and not native_logged:
+                self.hw.log(f"   [zen5_stress C{c}] PASS ({', '.join(native_parts)}, 0 errors)")
             return True, "", spent
         finally:
             self._save_profile(in_flight=None)
@@ -1485,6 +1538,7 @@ class SmartEngine:
     # ------------------------------------------------------------------ Public Entry Point
     def search(self):
         self._start_ts = time.time()
+        self._session_saved_ts = self._start_ts
         self._session_open = True
         self._save_profile(in_flight=None)
         try:
@@ -1527,15 +1581,22 @@ class SmartEngine:
             gain_pct = round((final_m["gops"] - b_gops) / b_gops * 100.0, 2)
             watt_delta = round(final_m["avg_w"] - b_w, 1)
             temp_delta = round(final_m["max_temp"] - b_t, 1)
-            elapsed_min = round((time.time() - self._start_ts) / 60.0, 1)
+            session_s = max(0.0, time.time() - self._start_ts)
+            session_min = round(session_s / 60.0, 1)
+            elapsed_min = round((getattr(self, "_prior_s_at_start", 0.0) + session_s) / 60.0, 1)
 
             if stable:
                 self._resume_clear()
             else:
                 self._save_profile(in_flight=None)
             self.hw.progress(1.0, "completed", 0)
+            dur_txt = (
+                f"{elapsed_min:.1f} min active, {session_min:.1f} min this session"
+                if self.resumed and getattr(self, "_prior_s_at_start", 0.0) >= 60.0
+                else f"{elapsed_min:.1f} min"
+            )
             self.hw.log(
-                f"=== COMPLETE ({elapsed_min:.1f} min) | CO: {self.core_co} | "
+                f"=== COMPLETE ({dur_txt}) | CO: {self.core_co} | "
                 f"Limits: {self.active_limits[0]}W/{self.active_limits[1]}A/{self.active_limits[2]}A | "
                 f"GOPS {gain_pct:+.1f}% | Power {watt_delta:+.1f} W | Temp {temp_delta:+.1f} °C ==="
             )
@@ -1570,6 +1631,7 @@ class SmartEngine:
                 "watt_delta": watt_delta,
                 "temp_delta": temp_delta,
                 "elapsed_min": elapsed_min,
+                "session_min": session_min,
                 "whea_count": len(self.whea_events),
                 "validated_min": [round(x / 60.0, 1) for x in self.core_validated_s],
                 "validation_backoffs": list(self.core_backoffs),

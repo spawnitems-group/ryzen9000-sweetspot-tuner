@@ -1,12 +1,13 @@
 # Ryzen 9000 Sweet-Spot Tuner
 
-**SpawnItems** · [spawnitems-group.gitlab.io](https://spawnitems-group.gitlab.io) · MIT License
+**Official repository** created and maintained by **Patrik Mozejko (SpawnItems)** · [spawnitems-group.gitlab.io](https://spawnitems-group.gitlab.io) · [GitLab](https://gitlab.com/spawnitems-group/ryzen9000-sweetspot-tuner) · [GitHub Mirror](https://github.com/spawnitems-group/ryzen9000-sweetspot-tuner) · MIT License
 
 Automatic **per-core Curve Optimizer** and **PBO power limits (PPT / TDC / EDC)** for **AMD Ryzen 9000 (Granite Ridge · Zen 5)**, starting with the **Ryzen 9 9950X**. Same philosophy and design system as the RDNA 4 and Ryzen 7 5800X3D Sweet-Spot Tuners: pick a goal and a safety level, click **Start**. Signed **PawnIO** driver only (no WinRing0), Dark/Light UI, 10 UI languages.
 
-> **Status: v1.1.6-alpha.** Hardware access (SMU mailbox, CO read/write, PBO limits, PM table) is verified on a real Ryzen 9 9950X (non-X3D; Gigabyte X670E AORUS PRO X, BIOS F41b). Other Ryzen 9000 models – including the 9950X3D – are refused until verified, one by one. The label "stable" follows only after 3 complete tester runs with a consistent crash guard plus one week of daily use without WHEA errors.
+> **Status: v1.1.7-alpha.** Hardware access (SMU mailbox, CO read/write, PBO limits, PM table) and the Zen 5 AVX-512 `sha3_keccak` stress stack are verified on a real Ryzen 9 9950X (non-X3D; Gigabyte X670E AORUS PRO X, BIOS F41b; first complete `v1.1.6-alpha` run passed with `+6.4 % GOPS`, `-5.3 W`, `-4.4 °C`, `0` WHEA, `0/16` validation back-offs). Other Ryzen 9000 models – including the 9950X3D – are refused until verified, one by one. The label "stable" follows only after 3 complete tester runs with a consistent crash guard plus one week of daily use without WHEA errors.
 
-### New in v1.1.4 – v1.1.6
+### New in v1.1.4 – v1.1.7
+* **Field-refined Phase 4 power-knee bracketing & cold-boot applier hardening (v1.1.7):** Noise-aware PPT tie-breaker and real power-knee bracketing in Stage 4B (avoids picking unconstrained 260 W over a tighter 210–220 W sweet spot), cold-boot `--info` retry in `apply_sweetspot.ps1` (prevents transient `0x00000000` SMU reads from falsely triggering the BIOS-update lockout), live `sha3_keccak` GOPS logging, and `Quick_Check.bat` PawnIO + SHA-3 verification.
 * **Built-in AVX-512 SHA-3 (`sha3_keccak`, engine 2.3) + y-cruncher `N63`:** Native 8-way Zen 5 AVX-512 NIST Keccak-f[1600] (`vprolq`/`vpternlogq`) at peak boost and y-cruncher `N63` (NTT v2 AVX-512 integer) catch subtle Curve Optimizer errors before Prime95 runs.
 * **BIOS-safe is the default:** no edge search, no extra freeze risk – your own BIOS Curve Optimizer is validated core by core and only relaxed where it fails. The edge search (Safest / Standard / Maximum) is an explicit opt-in with an honest freeze warning, plus safer `-50` floor margins (`+4` Standard / `+5` Safest).
 * **Auto-resume after a freeze:** reset, log in – the tuner reopens itself, shows the last test and continues after a 30 s countdown. A crash marker that survives a hard reset makes sure a value that froze is **never tested again**.

@@ -1,6 +1,6 @@
 """Ryzen 9000 Sweet-Spot Tuner – desktop UI (pure tkinter, zero external dependencies).
 SpawnItems portfolio edition matching spawnitems-group.gitlab.io, RDNA 4 & 5800X3D tuners 1:1.
-v1.1.6-alpha: Hardware-verified for AMD Ryzen 9 9950X (Dual-CCD 16-Core · Zen 5 AVX-512)."""
+v1.1.7-alpha: Hardware-verified for AMD Ryzen 9 9950X (Dual-CCD 16-Core · Zen 5 AVX-512)."""
 import ctypes
 import json
 import os
@@ -23,7 +23,7 @@ from i18n import _
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "Ryzen 9000 Sweet-Spot Tuner"
-APP_VERSION = "v1.1.6-alpha"
+APP_VERSION = "v1.1.7-alpha"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/ryzen9000-sweetspot-tuner"
